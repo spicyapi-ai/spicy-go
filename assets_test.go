@@ -679,8 +679,8 @@ func TestAShortRetryAfterIsStillHonoured(t *testing.T) {
 	}
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	if len(api.sleeps) != 1 || api.sleeps[0] != time.Second {
-		t.Errorf("sleeps = %v, want the server's one second", api.sleeps)
+	if len(api.sleeps) != 1 || api.sleeps[0] < time.Second || api.sleeps[0] > 1200*time.Millisecond {
+		t.Errorf("sleeps = %v, want at least 1s with up to +20%% positive jitter", api.sleeps)
 	}
 }
 

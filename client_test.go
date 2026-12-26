@@ -1345,3 +1345,202 @@ func TestUploadFileDoesNotGuessKeynoteFromDotKey(t *testing.T) {
 		t.Errorf("an explicit Keynote upload did not reach the API: %v", got)
 	}
 }
+
+// -- Connection pool, Retry-After positive jitter and 50302 non-retry -------
+
+func TestDefaultHTTPClientClonesTransportWithLargerPool(t *testing.T) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		t.Skip("http.DefaultTransport is not *http.Transport")
+	}
+	origMaxIdle := base.MaxIdleConns
+	origPerHost := base.MaxIdleConnsPerHost
+	origIdleTimeout := base.IdleConnTimeout
+
+	client, err := New(Options{APIKey: "sk-test", BaseURL: "https://api.example.invalid/api/v1"})
+	if err != nil {
+		t.Fatalf("build a client: %v", err)
+	}
+	hc, ok := client.httpClient.(*http.Client)
+	if !ok || hc == nil {
+		t.Fatalf("default httpClient = %T, want *http.Client", client.httpClient)
+	}
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("default Transport = %T, want *http.Transport", hc.Transport)
+	}
+	if tr == base {
+		t.Fatal("default Transport must clone http.DefaultTransport rather than sharing it")
+	}
+	if tr.MaxIdleConnsPerHost != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 32", tr.MaxIdleConnsPerHost)
+	}
+	if tr.MaxIdleConns != 128 {
+		t.Errorf("MaxIdleConns = %d, want 128", tr.MaxIdleConns)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Errorf("IdleConnTimeout = %v, want 90s", tr.IdleConnTimeout)
+	}
+	if base.MaxIdleConns != origMaxIdle || base.MaxIdleConnsPerHost != origPerHost || base.IdleConnTimeout != origIdleTimeout {
+		t.Errorf("http.DefaultTransport was mutated: (%d, %d, %v)",
+			base.MaxIdleConns, base.MaxIdleConnsPerHost, base.IdleConnTimeout)
+	}
+}
+
+func TestRetryAfterAppliesPositiveJitterNeverEarly(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	httpDate3s := fixedNow.Add(3 * time.Second).UTC().Format(http.TimeFormat)
+
+	cases := []struct {
+		name        string
+		retryAfter  string
+		randVal     float64
+		wantSleep   time.Duration
+		minExpected time.Duration
+	}{
+		{name: "seconds floor", retryAfter: "2", randVal: 0.0, wantSleep: 2 * time.Second, minExpected: 2 * time.Second},
+		{name: "seconds mid", retryAfter: "2", randVal: 0.5, wantSleep: 2200 * time.Millisecond, minExpected: 2 * time.Second},
+		{name: "seconds ceil", retryAfter: "2", randVal: 1.0, wantSleep: 2400 * time.Millisecond, minExpected: 2 * time.Second},
+		{name: "http-date mid", retryAfter: httpDate3s, randVal: 0.5, wantSleep: 3300 * time.Millisecond, minExpected: 3 * time.Second},
+		{name: "clamps negative rand", retryAfter: "2", randVal: -0.5, wantSleep: 2 * time.Second, minExpected: 2 * time.Second},
+		{name: "clamps high rand", retryAfter: "2", randVal: 2.0, wantSleep: 2400 * time.Millisecond, minExpected: 2 * time.Second},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts int
+			var sleeps []time.Duration
+			client, err := New(Options{
+				APIKey:  "sk-test",
+				BaseURL: "https://api.example.invalid/api/v1",
+				Now:     func() time.Time { return fixedNow },
+				Rand:    func() float64 { return tc.randVal },
+				Sleep: func(ctx context.Context, d time.Duration) error {
+					sleeps = append(sleeps, d)
+					return ctx.Err()
+				},
+				HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
+					attempts++
+					if attempts == 1 {
+						return &http.Response{
+							StatusCode: http.StatusTooManyRequests,
+							Header: http.Header{
+								"Content-Type": []string{"application/json"},
+								"Retry-After":  []string{tc.retryAfter},
+							},
+							Body:    bodyOf(`{"code":429,"msg":"rate limited","request_id":"r1","data":null}`),
+							Request: req,
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       bodyOf(`{"code":200,"msg":"ok","request_id":"r2","data":{"taskId":"t1","state":"succeeded"}}`),
+						Request:    req,
+					}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatalf("build a client: %v", err)
+			}
+
+			if _, err := client.GetTask(context.Background(), "t1"); err != nil {
+				t.Fatalf("GetTask: %v", err)
+			}
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+			if len(sleeps) != 1 {
+				t.Fatalf("sleeps = %v, want 1 sleep", sleeps)
+			}
+			if sleeps[0] < tc.minExpected {
+				t.Errorf("sleep %v woke earlier than Retry-After %v", sleeps[0], tc.minExpected)
+			}
+			if sleeps[0] != tc.wantSleep {
+				t.Errorf("sleep = %v, want %v", sleeps[0], tc.wantSleep)
+			}
+		})
+	}
+}
+
+func TestCode50302IsNotRetried(t *testing.T) {
+	refundedErr := &APIError{Status: http.StatusServiceUnavailable, Code: CodeGenerationRefunded}
+	if refundedErr.Retryable() {
+		t.Fatal("50302 must not report Retryable() == true")
+	}
+	if !refundedErr.Refunded() {
+		t.Fatal("50302 must report Refunded() == true")
+	}
+
+	var attempts atomic.Int64
+	var sleeps atomic.Int64
+	client, err := New(Options{
+		APIKey:  "sk-test",
+		BaseURL: "https://api.example.invalid/api/v1",
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			sleeps.Add(1)
+			return ctx.Err()
+		},
+		HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       bodyOf(`{"code":50302,"msg":"generation failed and refunded","request_id":"r_50302","data":null}`),
+				Request:    req,
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("build a client: %v", err)
+	}
+
+	_, err = client.CreateTask(context.Background(), CreateTaskInput{
+		Model: "m", Input: map[string]any{"prompt": "p"},
+	}, "spicy-idem-50302", CreateTaskOptions{})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != CodeGenerationRefunded || !apiErr.Refunded() {
+		t.Fatalf("want refunded *APIError 50302, got %v", err)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("50302 was retried: %d attempts, want 1", got)
+	}
+	if got := sleeps.Load(); got != 0 {
+		t.Errorf("50302 slept %d times, want 0", got)
+	}
+
+	// Counter-case: HTTP 503 with code 50301 is still retried on a replayable request.
+	var attempts50301 atomic.Int64
+	retryClient, err := New(Options{
+		APIKey:  "sk-test",
+		BaseURL: "https://api.example.invalid/api/v1",
+		Sleep:   func(ctx context.Context, d time.Duration) error { return ctx.Err() },
+		HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
+			if attempts50301.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       bodyOf(`{"code":50301,"msg":"no deployment","request_id":"r_50301","data":null}`),
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusAccepted,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       bodyOf(`{"code":200,"msg":"ok","request_id":"r_ok","data":{"taskId":"t2","state":"queued"}}`),
+				Request:    req,
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("build retry client: %v", err)
+	}
+	if _, err := retryClient.CreateTask(context.Background(), CreateTaskInput{
+		Model: "m", Input: map[string]any{"prompt": "p"},
+	}, "spicy-idem-50301", CreateTaskOptions{}); err != nil {
+		t.Fatalf("50301 should retry and succeed: %v", err)
+	}
+	if got := attempts50301.Load(); got != 2 {
+		t.Errorf("50301 attempts = %d, want 2", got)
+	}
+}

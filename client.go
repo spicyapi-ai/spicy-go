@@ -47,6 +47,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -112,9 +113,12 @@ const (
 	// WebhookTolerance is the default clock skew VerifyWebhook accepts.
 	WebhookTolerance = 5 * time.Minute
 
-	baseRetryDelay   = 500 * time.Millisecond
-	maxRetryDelay    = 8 * time.Second
-	maxResponseBytes = 8 << 20
+	baseRetryDelay             = 500 * time.Millisecond
+	maxRetryDelay              = 8 * time.Second
+	maxResponseBytes           = 8 << 20
+	defaultMaxIdleConns        = 128
+	defaultMaxIdleConnsPerHost = 32
+	defaultIdleConnTimeout     = 90 * time.Second
 )
 
 // Task states. The two in-flight states are the stable part of this set:
@@ -799,7 +803,7 @@ func New(opts Options) (*Client, error) {
 		sleep:          opts.Sleep,
 	}
 	if client.httpClient == nil {
-		client.httpClient = &http.Client{}
+		client.httpClient = defaultHTTPClient()
 	}
 	if client.requestTimeout <= 0 {
 		client.requestTimeout = DefaultRequestTimeout
@@ -827,6 +831,31 @@ func New(opts Options) (*Client, error) {
 		client.sleep = sleepWithContext
 	}
 	return client, nil
+}
+
+// defaultHTTPClient builds an *http.Client backed by a cloned Transport whose
+// per-host idle pool fits concurrent callers instead of net/http's default
+// MaxIdleConnsPerHost of 2.
+func defaultHTTPClient() *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	transport.MaxIdleConns = defaultMaxIdleConns
+	transport.MaxIdleConnsPerHost = defaultMaxIdleConnsPerHost
+	transport.IdleConnTimeout = defaultIdleConnTimeout
+	return &http.Client{Transport: transport}
 }
 
 // ListModelsOptions filters the catalogue. A zero field means "do not filter".
@@ -2075,11 +2104,14 @@ func (c *Client) do(ctx context.Context, spec request) error {
 		if !parsed {
 			// Not an envelope - usually an HTML error page from an edge network. Only the HTTP
 			// status is available to go on, because there is no business code at all.
-			if spec.replayable && attempt < c.maxRetries && retryableHTTP[status] && c.canWaitFor(ctx, retryAfter) {
-				if waitErr := c.sleep(ctx, c.backoff(attempt, retryAfter)); waitErr != nil {
-					return waitErr
+			if spec.replayable && attempt < c.maxRetries && retryableHTTP[status] {
+				delay := c.backoff(attempt, retryAfter)
+				if c.canWaitFor(ctx, retryAfter, delay) {
+					if waitErr := c.sleep(ctx, delay); waitErr != nil {
+						return waitErr
+					}
+					continue
 				}
-				continue
 			}
 			return &APIError{
 				Status:     status,
@@ -2091,11 +2123,14 @@ func (c *Client) do(ctx context.Context, spec request) error {
 		if status/100 != 2 || env.Code != CodeSuccess {
 			// A server that asks for a longer wait than this call can give gets its answer handed
 			// back at once rather than slept through: see canWaitFor.
-			if spec.replayable && attempt < c.maxRetries && retryableCode[env.Code] && c.canWaitFor(ctx, retryAfter) {
-				if waitErr := c.sleep(ctx, c.backoff(attempt, retryAfter)); waitErr != nil {
-					return waitErr
+			if spec.replayable && attempt < c.maxRetries && retryableCode[env.Code] {
+				delay := c.backoff(attempt, retryAfter)
+				if c.canWaitFor(ctx, retryAfter, delay) {
+					if waitErr := c.sleep(ctx, delay); waitErr != nil {
+						return waitErr
+					}
+					continue
 				}
-				continue
 			}
 			return &APIError{
 				Status:     status,
@@ -2180,14 +2215,15 @@ func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, [
 	return resp.StatusCode, resp.Header, body, nil
 }
 
-// backoff waits as long as the server asked, and otherwise doubles with jitter
-// so that a batch of failures does not come back as one thundering herd.
+// backoff waits at least as long as the server asked, adding positive jitter so
+// that rate-limited callers do not resume in lockstep, and otherwise doubles
+// with jitter.
 func (c *Client) backoff(attempt int, retryAfter time.Duration) time.Duration {
 	if retryAfter > 0 {
 		if retryAfter > maxRetryDelay {
-			return maxRetryDelay
+			retryAfter = maxRetryDelay
 		}
-		return retryAfter
+		return c.positiveJitter(retryAfter)
 	}
 	delay := time.Duration(1<<uint(attempt)) * baseRetryDelay
 	if delay <= 0 || delay > maxRetryDelay {
@@ -2207,7 +2243,7 @@ func (c *Client) backoff(attempt int, retryAfter time.Duration) time.Duration {
 // request ID under a timeout that never happened. The asset library's daily
 // limit (429 with Retry-After until 00:00 UTC) is the case that made this
 // visible. Shorter waits are retried as before.
-func (c *Client) canWaitFor(ctx context.Context, retryAfter time.Duration) bool {
+func (c *Client) canWaitFor(ctx context.Context, retryAfter, delay time.Duration) bool {
 	if retryAfter <= 0 {
 		return true
 	}
@@ -2216,8 +2252,11 @@ func (c *Client) canWaitFor(ctx context.Context, retryAfter time.Duration) bool 
 	}
 	// The context's deadline is on the real clock, so it is compared with the real clock rather
 	// than with Options.Now.
-	if deadline, ok := ctx.Deadline(); ok && retryAfter > time.Until(deadline) {
-		return false
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if retryAfter > remaining || delay > remaining {
+			return false
+		}
 	}
 	return true
 }
@@ -2246,6 +2285,21 @@ func failureReason(data json.RawMessage) string {
 // jitter spreads a delay over ±20 percent.
 func (c *Client) jitter(d time.Duration) time.Duration {
 	return time.Duration(float64(d) * (0.8 + 0.4*c.rand()))
+}
+
+// positiveJitter adds 0 to +20 percent so rate-limited callers do not resume in
+// lockstep while never waking earlier than the server requested.
+func (c *Client) positiveJitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	r := c.rand()
+	if r < 0 {
+		r = 0
+	} else if r > 1 {
+		r = 1
+	}
+	return d + time.Duration(float64(d)*0.2*r)
 }
 
 // parseRetryAfter reads the header in both of its documented forms: a count of
