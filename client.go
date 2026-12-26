@@ -47,13 +47,13 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -833,29 +833,31 @@ func New(opts Options) (*Client, error) {
 	return client, nil
 }
 
-// defaultHTTPClient builds an *http.Client backed by a cloned Transport whose
-// per-host idle pool fits concurrent callers instead of net/http's default
-// MaxIdleConnsPerHost of 2.
-func defaultHTTPClient() *http.Client {
-	var transport *http.Transport
+var sharedTransport = sync.OnceValue(func() *http.Transport {
+	transport := &http.Transport{
+		Proxy:             http.ProxyFromEnvironment,
+		ForceAttemptHTTP2: true,
+	}
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
 		transport = base.Clone()
-	} else {
-		transport = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			ForceAttemptHTTP2:     true,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
 	}
 	transport.MaxIdleConns = defaultMaxIdleConns
 	transport.MaxIdleConnsPerHost = defaultMaxIdleConnsPerHost
 	transport.IdleConnTimeout = defaultIdleConnTimeout
-	return &http.Client{Transport: transport}
+	return transport
+})
+
+// defaultHTTPClient builds an *http.Client backed by a single process-wide
+// cloned Transport whose per-host idle pool fits concurrent callers instead of
+// net/http's default MaxIdleConnsPerHost of 2. If the application replaced
+// http.DefaultTransport with a custom RoundTripper, return &http.Client{} so
+// that wrapper (tracing, enterprise proxy, test stub) remains in the request
+// path.
+func defaultHTTPClient() *http.Client {
+	if base, ok := http.DefaultTransport.(*http.Transport); !ok || base == nil {
+		return &http.Client{}
+	}
+	return &http.Client{Transport: sharedTransport()}
 }
 
 // ListModelsOptions filters the catalogue. A zero field means "do not filter".

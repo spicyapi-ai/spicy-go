@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1384,6 +1385,75 @@ func TestDefaultHTTPClientClonesTransportWithLargerPool(t *testing.T) {
 	if base.MaxIdleConns != origMaxIdle || base.MaxIdleConnsPerHost != origPerHost || base.IdleConnTimeout != origIdleTimeout {
 		t.Errorf("http.DefaultTransport was mutated: (%d, %d, %v)",
 			base.MaxIdleConns, base.MaxIdleConnsPerHost, base.IdleConnTimeout)
+	}
+}
+
+func TestNewSharesTransportPoolAcrossClients(t *testing.T) {
+	var newConns atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"msg":"ok","request_id":"r","data":{"available":"1.0","held":"0","total":"1.0"}}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	var firstTransport *http.Transport
+	for i := 0; i < 200; i++ {
+		client, err := New(Options{APIKey: "sk-test", BaseURL: server.URL})
+		if err != nil {
+			t.Fatalf("build client #%d: %v", i, err)
+		}
+		tr, ok := client.httpClient.(*http.Client).Transport.(*http.Transport)
+		if !ok || tr == nil {
+			t.Fatalf("client #%d transport = %T, want *http.Transport", i, client.httpClient.(*http.Client).Transport)
+		}
+		if firstTransport == nil {
+			firstTransport = tr
+		} else if tr != firstTransport {
+			t.Fatalf("client #%d created a separate *http.Transport instead of sharing the process-wide pool", i)
+		}
+		if _, err := client.GetBalance(context.Background()); err != nil {
+			t.Fatalf("client #%d GetBalance: %v", i, err)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Errorf("200 sequential New() clients opened %d TCP connections, want 1 shared keep-alive connection", got)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestDefaultHTTPClientRespectsReplacedDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	defer func() { http.DefaultTransport = orig }()
+
+	var calls atomic.Int64
+	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       bodyOf(`{"code":200,"msg":"ok","request_id":"r","data":{"available":"1.0","held":"0","total":"1.0"}}`),
+			Request:    req,
+		}, nil
+	})
+
+	client, err := New(Options{APIKey: "sk-test", BaseURL: "https://api.example.invalid/api/v1"})
+	if err != nil {
+		t.Fatalf("build client: %v", err)
+	}
+	if _, err := client.GetBalance(context.Background()); err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("replaced http.DefaultTransport saw %d requests, want 1", got)
 	}
 }
 
