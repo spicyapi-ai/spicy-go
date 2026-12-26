@@ -1347,6 +1347,35 @@ func TestUploadFileDoesNotGuessKeynoteFromDotKey(t *testing.T) {
 	}
 }
 
+func TestUploadFileInfers3DModelTypes(t *testing.T) {
+	cases := map[string]string{
+		"mesh.glb": "model/gltf-binary",
+		"RIG.FBX":  "model/x-fbx",
+		"prop.obj": "model/obj",
+		"part.STL": "model/stl",
+	}
+	for name, want := range cases {
+		t.Run(name, func(t *testing.T) {
+			client, seen := uploadIntakeAPI(t)
+			path := filepath.Join(t.TempDir(), name)
+			if err := os.WriteFile(path, []byte("mesh bytes"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", path, err)
+			}
+
+			_, err := client.UploadFile(context.Background(), path, "")
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Code != 400 {
+				t.Fatalf("expected the fake API's own rejection, got %v", err)
+			}
+			got := seen()
+			if len(got) != 1 || !strings.HasPrefix(got[0], "POST /common/upload-url ") ||
+				!strings.Contains(got[0], `"contentType":"`+want+`"`) {
+				t.Errorf("requests = %v, want one upload-url call for %s", got, want)
+			}
+		})
+	}
+}
+
 // -- Connection pool, Retry-After positive jitter and 50302 non-retry -------
 
 func TestDefaultHTTPClientClonesTransportWithLargerPool(t *testing.T) {

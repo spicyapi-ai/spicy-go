@@ -45,9 +45,38 @@ func TestContractHasNotDrifted(t *testing.T) {
 		StateQueued, StateRunning, StateSucceeded, StateFailed, StateCanceled, StateExpired,
 	})
 	assertEnum(t, text, "    UploadURLRequest:", "contentType:", acceptedUploadTypes)
+	// Reasons the contract shares with other surfaces (hosted MCP limits, policy/compliance gates,
+	// checkout lifecycle, quote validation, and feature toggles). They are not asset-library
+	// reasons, and APIError.Reason passes them through unchanged. Listing them here keeps the
+	// comparison exact, so a reason added to the contract later still has to be placed on purpose.
+	nonAssetErrorReasons := []string{
+		"adult_confirmation_required",
+		"checkout_expires_on_its_own",
+		"checkout_not_cancelable",
+		"connector_cap_exceeded",
+		"connector_cap_required",
+		"custom_lora_disabled",
+		"mcp_account_not_allowed",
+		"minor_safety",
+		"public_figure",
+		"real_people_attestation_required",
+		"real_person_rejected",
+		"region_model_unavailable",
+		"safety_policy_blocked",
+		"safety_review_required",
+		"subject_swap_disabled",
+		"uk_prohibited",
+		"unsupported_combination",
+		"unverified_cap_exceeded",
+	}
+	for _, r := range nonAssetErrorReasons {
+		if IsAssetErrorReason(r) {
+			t.Fatalf("nonAssetErrorReasons overlaps assetErrorReasons: %q", r)
+		}
+	}
 	// The asset library's reasons, sorts and sources: a reason missing here is still passed through,
 	// but a sort or source missing here is refused locally before the server ever sees it.
-	assertEnum(t, text, "    ErrorEnvelope:", "reason:", assetErrorReasons)
+	assertEnum(t, text, "    ErrorEnvelope:", "reason:", assetErrorReasons, nonAssetErrorReasons)
 	assertEnum(t, text, "      operationId: listAssets", "name: sort,", assetSorts)
 	assertEnum(t, text, "    AssetCreateRequest:", "source:", assetSources)
 }
@@ -95,12 +124,12 @@ func assertEnum(t *testing.T, contract, anchor, field string, ours ...[]string) 
 	if start < 0 {
 		t.Fatalf("the contract has no %s schema", anchor)
 	}
-	window := contract[start:min(start+4000, len(contract))]
+	window := contract[start:min(start+8000, len(contract))]
 	at := strings.Index(window, field)
 	if at < 0 {
 		t.Fatalf("%s has no %s property", anchor, field)
 	}
-	match := enumPattern.FindStringSubmatch(window[at:min(at+600, len(window))])
+	match := enumPattern.FindStringSubmatch(window[at:min(at+2000, len(window))])
 	if match == nil {
 		t.Fatalf("%s.%s has no enum", anchor, field)
 	}

@@ -1499,14 +1499,20 @@ var uploadContentTypes = map[string]string{
 	// LoRA weights for loras[].path. The contract names no narrower type for a .safetensors
 	// file, so it travels as application/octet-stream, and commit checks that it is complete.
 	".safetensors": "application/octet-stream",
+
+	// 3D models for retexture, rig, animate and convert endpoints (mesh_url), up to 90 MiB.
+	".glb": "model/gltf-binary",
+	".fbx": "model/x-fbx",
+	".obj": "model/obj",
+	".stl": "model/stl",
 }
 
 // CreateUploadURL asks for a presigned slot for exactly one file of exactly
 // the declared size. Images are capped at 10 MiB, audio and video at 90 MiB
 // and 600 seconds, reference documents (PDF, Office, iWork, plain text and
-// Markdown) at 90 MiB, and LoRA weights (application/octet-stream, a
-// .safetensors file) at 2 GiB; the ticket's MaxBytes is the authoritative
-// ceiling.
+// Markdown) and 3D models (GLB, FBX, OBJ and STL) at 90 MiB, and LoRA weights
+// (application/octet-stream, a .safetensors file) at 2 GiB; the ticket's
+// MaxBytes is the authoritative ceiling.
 //
 // The ticket lives about twenty minutes (two hours for LoRA weights) and that
 // window covers both the PUT and the commit, so ask for it right before
@@ -2382,6 +2388,10 @@ var acceptedUploadTypes = []string{
 	"text/plain",
 	"text/markdown",
 	"application/octet-stream",
+	"model/gltf-binary",
+	"model/x-fbx",
+	"model/obj",
+	"model/stl",
 }
 
 func isAcceptedUploadType(contentType string) bool {
