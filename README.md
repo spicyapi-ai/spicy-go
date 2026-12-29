@@ -75,6 +75,10 @@ Not every result is a file. Speech-to-text models answer in `Output.Text`, with 
 `Output.Embeddings`, one vector per input in input order. Image-to-3D and text-to-3D models return
 one asset with role `mesh`, a `.glb` file.
 
+Decision models return `Output.Decision.Answers` keyed by the question names you sent.
+Read each answer's `Type` before using `Noul`, `Choice`, `Score` or `Box`. For audio separation,
+read each asset's `Stem` to identify the track.
+
 ## Skipping the first poll
 
 `WaitSeconds` asks the service to hold the connection open until the task finishes, which on a
@@ -295,6 +299,17 @@ thirty requests a minute shared by every key, and that limiter fails closed — 
 lock every other key out of its own reporting. Follow a task with `WaitForTerminal`. Settlement
 can also land late, so a figure read today can still change tomorrow.
 
+## Webhooks
+
+For an account endpoint, call `event, err := spicy.VerifyWebhookEvent(secret, r.Header, rawBody, 0)`
+with the endpoint's `whsec_` secret and the original request bytes. The default clock tolerance is
+five minutes. During rotation, either signature in `webhook-signature` can match.
+
+After checking `err`, deduplicate by `event.ID` and use `event.Type` and `event.APIVersion`
+to decode `event.Data.Object`. For a task event, use `json.Unmarshal(event.Data.Object, &task)`
+with a `spicy.Task`. A `balance.low` event carries `balanceUsd`, `thresholdUsd` and `currency`.
+For a per-task `callBackUrl` delivery with `X-Webhook-*` headers, use `spicy.VerifyWebhook`.
+
 ## Errors
 
 Failures come back as `*spicy.APIError`, reachable with `errors.As`:
@@ -318,6 +333,7 @@ shared by three different business codes**, so the status alone is not enough to
 | `40004` | no deployment serves that parameter combination | change the named parameter |
 | `40310` | the account's email address is not verified yet | open the verification link; the same key then works |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
+| `42901` | account concurrency limit reached | replayable requests retry with the same key when `Retry-After` fits the 30-second limit and your context |
 | `503` | a dependency is briefly unavailable | back off by `RetryAfter` |
 | `50301` | no usable deployment or price right now | refresh the catalogue, do not hammer |
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |

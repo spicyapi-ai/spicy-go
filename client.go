@@ -110,11 +110,11 @@ const (
 	// DefaultMaxRetries is how many extra attempts a replayable request gets.
 	DefaultMaxRetries = 3
 
-	// WebhookTolerance is the default clock skew VerifyWebhook accepts.
+	// WebhookTolerance is the default clock skew for both webhook verifiers.
 	WebhookTolerance = 5 * time.Minute
 
 	baseRetryDelay             = 500 * time.Millisecond
-	maxRetryDelay              = 8 * time.Second
+	maxRetryDelay              = 30 * time.Second
 	maxResponseBytes           = 8 << 20
 	defaultMaxIdleConns        = 128
 	defaultMaxIdleConnsPerHost = 32
@@ -164,6 +164,8 @@ const (
 //	       key works as soon as the address is verified.
 //	40901  the quote expired, or the request or price changed since it was
 //	       signed. Quote again, then resubmit.
+//	42901  the account's concurrency limit was reached. Honour Retry-After
+//	       and reuse the same idempotency key.
 //	503    a supporting dependency is briefly unavailable. Retryable; honour
 //	       Retry-After when the response carries it.
 //	50301  the model itself has no usable deployment or effective price.
@@ -185,6 +187,7 @@ const (
 	CodeSpendCapReached        = 40202
 	CodeEmailNotVerified       = 40310
 	CodeQuoteRejected          = 40901
+	CodeConcurrencyLimit       = 42901
 	CodeDependencyUnavailable  = 503
 	CodeModelUnavailable       = 50301
 	CodeGenerationRefunded     = 50302
@@ -199,6 +202,7 @@ var retryableHTTP = map[int]bool{408: true, 429: true, 500: true, 502: true, 503
 // idempotency key, so resending it here would be a different request.
 var retryableCode = map[int]bool{
 	429:                       true,
+	CodeConcurrencyLimit:      true,
 	500:                       true,
 	CodeDependencyUnavailable: true,
 	CodeModelUnavailable:      true,
@@ -307,6 +311,8 @@ type ModelPrice struct {
 	// Price is a decimal USD string. Keep it a string end to end; binary
 	// floating point cannot hold these amounts exactly.
 	Price string `json:"price"`
+	// OfficialFallbackPrice is the price for this tier if the economy route fails.
+	OfficialFallbackPrice string `json:"officialFallbackPrice,omitempty"`
 	// RegularPrice is the undiscounted price, present only while an offer runs.
 	RegularPrice string     `json:"regularPrice,omitempty"`
 	OfferLabel   string     `json:"offerLabel,omitempty"`
@@ -352,7 +358,8 @@ type Model struct {
 	Toolkit string `json:"toolkit,omitempty"`
 	// TaskTimeoutSeconds is the platform execution deadline, not the duration
 	// of the media that comes out.
-	TaskTimeoutSeconds int `json:"taskTimeoutSeconds"`
+	TaskTimeoutSeconds       int `json:"taskTimeoutSeconds"`
+	MaxOutputDurationSeconds int `json:"maxOutputDurationSeconds,omitempty"`
 	// Enabled and Available both have to be true before a model can be called.
 	Enabled   bool `json:"enabled"`
 	Available bool `json:"available"`
@@ -386,11 +393,13 @@ type Quote struct {
 	// QuoteID goes back to CreateTask together with ExpectedCost.
 	QuoteID string `json:"quoteId"`
 	Model   string `json:"model"`
-	// EstimatedCost is what the request is expected to cost, MaxCharge the
-	// ceiling. Both are decimal USD strings.
+	// EstimatedCost is the hold and MaxCharge the ceiling, in decimal USD.
 	EstimatedCost string `json:"estimatedCost"`
 	MaxCharge     string `json:"maxCharge"`
-	Currency      string `json:"currency"`
+	// ExpectedCharge is the charge if the economy route succeeds.
+	ExpectedCharge string   `json:"expectedCharge,omitempty"`
+	BillingRoutes  []string `json:"billingRoutes,omitempty"`
+	Currency       string   `json:"currency"`
 	// Quantity and Unit explain how the amount was reached.
 	Quantity  string    `json:"quantity"`
 	Unit      string    `json:"unit"`
@@ -478,6 +487,7 @@ type Asset struct {
 	DurationSeconds float64    `json:"durationSeconds,omitempty"`
 	Bytes           int64      `json:"bytes,omitempty"`
 	Role            string     `json:"role,omitempty"`
+	Stem            string     `json:"stem,omitempty"`
 	NSFW            bool       `json:"nsfw,omitempty"`
 	// Pending means the artefact is still being copied into our own storage.
 	Pending bool `json:"pending,omitempty"`
@@ -520,7 +530,35 @@ type TaskOutput struct {
 	// Embeddings holds the vectors an embedding model returned. Nil on every
 	// other task.
 	Embeddings *TaskEmbeddings `json:"embeddings,omitempty"`
+	Decision   *TaskDecision   `json:"decision,omitempty"`
 	Assets     []Asset         `json:"assets,omitempty"`
+}
+
+// TaskDecision maps the question names supplied in the request to their answers.
+type TaskDecision struct {
+	InputTokens int64                     `json:"inputTokens"`
+	Answers     map[string]DecisionAnswer `json:"answers"`
+}
+
+// DecisionAnswer carries the fields for its Type. A zero score or probability
+// is a valid result, and the model may return null for box confidence.
+type DecisionAnswer struct {
+	Type          string             `json:"type"`
+	Noul          *float64           `json:"noul,omitempty"`
+	Choice        string             `json:"choice,omitempty"`
+	Score         *float64           `json:"score,omitempty"`
+	Confidence    *float64           `json:"confidence,omitempty"`
+	Probabilities map[string]float64 `json:"probabilities,omitempty"`
+	Legend        map[string]any     `json:"legend,omitempty"`
+	Box           *DecisionBox       `json:"box,omitempty"`
+}
+
+// DecisionBox gives the edges as fractions of the image height and width.
+type DecisionBox struct {
+	Top    float64 `json:"top"`
+	Bottom float64 `json:"bottom"`
+	Left   float64 `json:"left"`
+	Right  float64 `json:"right"`
 }
 
 // TaskEmbeddings is the result of an embedding task: one vector per input, in
@@ -591,6 +629,14 @@ type TaskRetention struct {
 	Source          string    `json:"source"`
 }
 
+// TaskFundingBreakdown splits the settled charge into decimal USD amounts.
+// Credit is omitted when zero.
+type TaskFundingBreakdown struct {
+	Prepaid string `json:"prepaid"`
+	Bonus   string `json:"bonus"`
+	Credit  string `json:"credit,omitempty"`
+}
+
 // Task is the full record returned by GetTask. Terminal and non-terminal
 // states share this shape.
 type Task struct {
@@ -603,7 +649,8 @@ type Task struct {
 	Input  map[string]any `json:"input,omitempty"`
 	Output *TaskOutput    `json:"output,omitempty"`
 	// ErrorCode is one of the nine ErrorCode constants. Branch on it.
-	ErrorCode string `json:"errorCode,omitempty"`
+	ErrorCode   string `json:"errorCode,omitempty"`
+	ErrorReason string `json:"errorReason,omitempty"`
 	// ErrorMessage explains the failure in English. It may carry the model
 	// service's own wording, with identifiers removed. Do not parse it.
 	ErrorMessage string `json:"errorMessage,omitempty"`
@@ -615,8 +662,10 @@ type Task struct {
 	// whose page states that content-policy refusals are billed, a task that
 	// fails with ErrorCodeContentRejected settles at the accepted estimate.
 	// Read Cost once Settled is true instead of assuming a failure was free.
-	Cost    string `json:"cost"`
-	Settled bool   `json:"settled"`
+	Cost         string                `json:"cost"`
+	Settled      bool                  `json:"settled"`
+	Funding      *TaskFundingBreakdown `json:"funding,omitempty"`
+	BillingRoute string                `json:"billingRoute,omitempty"`
 
 	CreatedAt        time.Time      `json:"createdAt"`
 	DeadlineAt       *time.Time     `json:"deadlineAt,omitempty"`
@@ -717,6 +766,7 @@ type UploadedFile struct {
 type DownloadTicket struct {
 	Key       string    `json:"key"`
 	URL       string    `json:"url"`
+	Filename  string    `json:"filename,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
@@ -1337,13 +1387,15 @@ type TaskListItem struct {
 	RequestID string `json:"requestId,omitempty"`
 	Model     string `json:"model"`
 	State     string `json:"state"`
+	ErrorCode string `json:"errorCode,omitempty"`
 	// Cost is the final charged amount once Settled is true, and the current
 	// held estimate before that. A decimal USD string, so an unsettled row is
 	// a ceiling rather than a bill.
-	Cost       string    `json:"cost"`
-	Settled    bool      `json:"settled"`
-	CreatedAt  time.Time `json:"createdAt"`
-	DeadlineAt time.Time `json:"deadlineAt"`
+	Cost       string                `json:"cost"`
+	Settled    bool                  `json:"settled"`
+	Funding    *TaskFundingBreakdown `json:"funding,omitempty"`
+	CreatedAt  time.Time             `json:"createdAt"`
+	DeadlineAt time.Time             `json:"deadlineAt"`
 	// CompletedAt is absent while the task is still in flight.
 	CompletedAt *time.Time `json:"completedAt,omitempty"`
 }
@@ -1874,6 +1926,7 @@ type FundingGrant struct {
 	ExpiresAt    *time.Time `json:"expiresAt,omitempty"`
 	// ModelSlugs restricts this grant. **Empty means every model**, not none.
 	ModelSlugs   []string  `json:"modelSlugs,omitempty"`
+	WebOnly      bool      `json:"webOnly,omitempty"`
 	CustomerMemo string    `json:"customerMemo"`
 	CreatedAt    time.Time `json:"createdAt"`
 }
@@ -1892,20 +1945,26 @@ func (c *Client) GetBalance(ctx context.Context) (*Balance, error) {
 
 // UsageDay is one day of activity. Day is a UTC calendar date, YYYY-MM-DD.
 type UsageDay struct {
-	Day       string `json:"day"`
-	Calls     int64  `json:"calls"`
-	Succeeded int64  `json:"succeeded"`
-	Failed    int64  `json:"failed"`
-	Spend     string `json:"spend"`
+	Day          string `json:"day"`
+	Calls        int64  `json:"calls"`
+	Succeeded    int64  `json:"succeeded"`
+	Failed       int64  `json:"failed"`
+	Spend        string `json:"spend"`
+	PrepaidSpend string `json:"prepaidSpend"`
+	BonusSpend   string `json:"bonusSpend"`
+	CreditSpend  string `json:"creditSpend,omitempty"`
 }
 
 // UsageModel is one model's share of the same window.
 type UsageModel struct {
-	Model     string `json:"model"`
-	Calls     int64  `json:"calls"`
-	Succeeded int64  `json:"succeeded"`
-	Failed    int64  `json:"failed"`
-	Spend     string `json:"spend"`
+	Model        string `json:"model"`
+	Calls        int64  `json:"calls"`
+	Succeeded    int64  `json:"succeeded"`
+	Failed       int64  `json:"failed"`
+	Spend        string `json:"spend"`
+	PrepaidSpend string `json:"prepaidSpend"`
+	BonusSpend   string `json:"bonusSpend"`
+	CreditSpend  string `json:"creditSpend,omitempty"`
 }
 
 // UsageReport is settled spend and call counts over one window.
@@ -1917,8 +1976,11 @@ type UsageReport struct {
 	To       string `json:"to"`
 	Currency string `json:"currency"`
 	// TotalSpend counts settled charges only, never pending holds.
-	TotalCalls int64  `json:"totalCalls"`
-	TotalSpend string `json:"totalSpend"`
+	TotalCalls   int64  `json:"totalCalls"`
+	TotalSpend   string `json:"totalSpend"`
+	PrepaidSpend string `json:"prepaidSpend"`
+	BonusSpend   string `json:"bonusSpend"`
+	CreditSpend  string `json:"creditSpend,omitempty"`
 	// Days and Models are sparse: a day or a model with no activity is absent
 	// rather than present with zeroes.
 	Days   []UsageDay   `json:"days"`
@@ -1962,9 +2024,73 @@ func (c *Client) GetUsage(ctx context.Context, opts UsageOptions) (*UsageReport,
 	return out, nil
 }
 
-// webhookEvent is the smallest shape that locates the task ID in either
+// WebhookEvent is a verified account-level event. Deduplicate on ID. Decode
+// Data.Object according to Type, for example into a Task for task.succeeded.
+type WebhookEvent struct {
+	ID         string `json:"id"`
+	Type       string `json:"type"`
+	Created    int64  `json:"created"`
+	APIVersion string `json:"api_version"`
+	Data       struct {
+		Object json.RawMessage `json:"object"`
+	} `json:"data"`
+}
+
+// VerifyWebhookEvent authenticates an account endpoint's Standard Webhooks
+// delivery with its whsec_ secret and the exact bytes received. Pass 0 for
+// the default five-minute tolerance. For callBackUrl use VerifyWebhook.
+func VerifyWebhookEvent(secret string, header http.Header, rawBody []byte, tolerance time.Duration) (*WebhookEvent, error) {
+	return verifyWebhookEvent(secret, header, rawBody, tolerance, time.Now())
+}
+
+func verifyWebhookEvent(secret string, header http.Header, rawBody []byte, tolerance time.Duration, now time.Time) (*WebhookEvent, error) {
+	encoded := strings.TrimPrefix(secret, "whsec_")
+	key, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(key) == 0 || strings.ContainsAny(encoded, "\r\n") {
+		return nil, fmt.Errorf("%w: invalid endpoint secret", ErrWebhookRejected)
+	}
+	id := header.Get("Webhook-Id")
+	timestamp := header.Get("Webhook-Timestamp")
+	signature := header.Get("Webhook-Signature")
+	if id == "" || strings.ContainsAny(id, ". \t\r\n") || signature == "" {
+		return nil, fmt.Errorf("%w: missing or invalid event ID or signature", ErrWebhookRejected)
+	}
+	seconds, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || seconds < 0 || strconv.FormatInt(seconds, 10) != timestamp {
+		return nil, fmt.Errorf("%w: invalid event timestamp", ErrWebhookRejected)
+	}
+
+	mac := hmac.New(sha256.New, key)
+	fmt.Fprintf(mac, "%s.%d.", id, seconds)
+	mac.Write(rawBody)
+	expected := []byte("v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	matched := false
+	for _, candidate := range strings.Fields(signature) {
+		if hmac.Equal(expected, []byte(candidate)) {
+			matched = true
+		}
+	}
+	if !matched {
+		return nil, ErrWebhookSignature
+	}
+	if tolerance <= 0 {
+		tolerance = WebhookTolerance
+	}
+	if skew := now.Truncate(time.Second).Sub(time.Unix(seconds, 0)); skew > tolerance || skew < -tolerance {
+		return nil, ErrWebhookStale
+	}
+
+	var event WebhookEvent
+	if err := json.Unmarshal(rawBody, &event); err != nil || event.ID != id || event.Type == "" ||
+		event.APIVersion == "" || len(event.Data.Object) == 0 || event.Data.Object[0] != '{' {
+		return nil, fmt.Errorf("%w: invalid event payload", ErrWebhookRejected)
+	}
+	return &event, nil
+}
+
+// callbackPayload is the smallest shape that locates the task ID in either
 // payload version.
-type webhookEvent struct {
+type callbackPayload struct {
 	TaskID string `json:"task_id"`
 	Data   struct {
 		TaskID string `json:"taskId"`
@@ -1975,10 +2101,7 @@ type webhookEvent struct {
 // the signature was computed over. Use that returned ID, not one you read out
 // of the body yourself.
 //
-// This verifies the scheme used by the per-task callBackUrl. Naming it precisely
-// matters because a second, account-level delivery scheme is planned; when that
-// ships it gets its own verifier rather than extra arguments here, so code
-// written against this function keeps working unchanged.
+// For events sent to an account-level endpoint, use VerifyWebhookEvent.
 //
 // The signature is
 //
@@ -2020,7 +2143,7 @@ func VerifyWebhook(secret string, header http.Header, rawBody []byte, tolerance 
 	// The taskId has to come out of an unverified payload here, but only to recompute the
 	// signature: a forged id produces a signature that does not match, so it is substituted rather
 	// than trusted.
-	var parsed webhookEvent
+	var parsed callbackPayload
 	if err := json.Unmarshal(rawBody, &parsed); err != nil {
 		return "", fmt.Errorf("%w: body is not JSON", ErrWebhookRejected)
 	}
@@ -2231,13 +2354,13 @@ func (c *Client) backoff(attempt int, retryAfter time.Duration) time.Duration {
 		if retryAfter > maxRetryDelay {
 			retryAfter = maxRetryDelay
 		}
-		return c.positiveJitter(retryAfter)
+		return min(c.positiveJitter(retryAfter), maxRetryDelay)
 	}
 	delay := time.Duration(1<<uint(attempt)) * baseRetryDelay
 	if delay <= 0 || delay > maxRetryDelay {
 		delay = maxRetryDelay
 	}
-	return c.jitter(delay)
+	return min(c.jitter(delay), maxRetryDelay)
 }
 
 // canWaitFor reports whether a retry that honours the server's Retry-After fits

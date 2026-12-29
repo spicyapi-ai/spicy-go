@@ -174,8 +174,11 @@ type AssetCharacter struct {
 	Note string `json:"note"`
 	// CoverAssetID and Cover are empty and nil while the character has no
 	// images.
-	CoverAssetID string        `json:"coverAssetId"`
-	Cover        *LibraryAsset `json:"cover"`
+	CoverAssetID  string        `json:"coverAssetId"`
+	Cover         *LibraryAsset `json:"cover"`
+	VoiceAssetID  string        `json:"voiceAssetId,omitempty"`
+	VoiceAsset    *LibraryAsset `json:"voiceAsset,omitempty"`
+	VoicePresetID string        `json:"voicePresetId,omitempty"`
 	// Assets are the character's images in order.
 	Assets    []LibraryAsset `json:"assets"`
 	Count     int            `json:"count"`

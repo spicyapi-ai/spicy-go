@@ -3,12 +3,101 @@ package spicy
 import (
 	"net/http"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 )
+
+// Check the pinned file even when the live contract cannot be reached.
+func TestResponseFieldsCoverContract(t *testing.T) {
+	raw, err := os.ReadFile("contracts/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	components := contractBlock(t, strings.Split(string(raw), "\n"), "components")
+	schemas := contractBlock(t, components, "schemas")
+	const answer = "TaskDecision.properties.answers.additionalProperties"
+	for path, response := range map[string]any{
+		"APIModelPrice":            ModelPrice{},
+		"APIModel":                 Model{},
+		"TaskQuoteResponse":        Quote{},
+		"TaskOutputAsset":          Asset{},
+		"TaskOutput":               TaskOutput{},
+		"TaskDecision":             TaskDecision{},
+		answer:                     DecisionAnswer{},
+		answer + ".properties.box": DecisionBox{},
+		"TaskFundingBreakdown":     TaskFundingBreakdown{},
+		"TaskRecord":               Task{},
+		"DownloadURLResponse":      DownloadTicket{},
+		"APIKeyTaskItem":           TaskListItem{},
+		"FundingGrantItem":         FundingGrant{},
+		"UsageDayItem":             UsageDay{},
+		"UsageModelItem":           UsageModel{},
+		"APIKeyUsageResponse":      UsageReport{},
+		"AssetEntity":              AssetCharacter{},
+	} {
+		t.Run(path, func(t *testing.T) {
+			schema := schemas
+			for _, key := range strings.Split(path, ".") {
+				schema = contractBlock(t, schema, key)
+			}
+			typ := reflect.TypeOf(response)
+			tags := map[string]bool{}
+			for _, field := range reflect.VisibleFields(typ) {
+				name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+				if field.IsExported() {
+					tags[name] = true
+				}
+			}
+			count := 0
+			for _, line := range contractBlock(t, schema, "properties") {
+				if strings.HasPrefix(line, " ") {
+					continue
+				}
+				name, _, ok := strings.Cut(line, ":")
+				if !ok {
+					t.Fatalf("unexpected property line %q", line)
+				}
+				count++
+				if !tags[name] {
+					t.Errorf("%s has no JSON field for %s.%s", typ.Name(), path, name)
+				}
+			}
+			if count == 0 {
+				t.Fatalf("no properties found for %s", path)
+			}
+		})
+	}
+}
+
+// The pinned YAML uses two-space block mappings. Read just the named subtree,
+// so nested fields and fields from the next schema cannot satisfy this check.
+func contractBlock(t *testing.T, lines []string, key string) []string {
+	t.Helper()
+	var block []string
+	found := false
+	for _, line := range lines {
+		if !found {
+			found = line == key+":"
+			continue
+		}
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		child, ok := strings.CutPrefix(line, "  ")
+		if !ok {
+			break
+		}
+		block = append(block, child)
+	}
+	if len(block) == 0 {
+		t.Fatalf("missing or empty contract block %q", key)
+	}
+	return block
+}
 
 // TestContractHasNotDrifted pins the contract facts hard-coded in this package to the published
 // contract.

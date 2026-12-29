@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -212,6 +213,90 @@ func TestWebhookAcceptsAFreshAuthenticDelivery(t *testing.T) {
 	}
 	if taskID != "task_real" {
 		t.Errorf("verified task id = %q, want task_real", taskID)
+	}
+}
+
+func TestVerifyWebhookEventServerVector(t *testing.T) {
+	// Fixed Standard Webhooks vector shared with the TypeScript SDK.
+	const secret = "whsec_//79/Pv6+fj39vX08/Lx8O/u7ezr6uno5+bl5OPi4eA="
+	const signature = "v1,nTLY0FyNVJAvBE9ncUAh3g5UvliB0uD+YUT2SwuAxb8="
+	const body = `{"id":"msg_sdk_fixture","type":"balance.low","created":1788134300,"api_version":"2026-09-20","data":{"object":{"balanceUsd":"0.000000001","thresholdUsd":"1","currency":"usd"}}}`
+	now := time.Unix(1788134400, 0)
+	header := http.Header{}
+	header.Set("webhook-id", "msg_sdk_fixture")
+	header.Set("webhook-timestamp", "1788134400")
+	for _, sig := range []string{signature, "v1,AAAA " + signature, signature + " v1,AAAA"} {
+		header.Set("webhook-signature", sig)
+		event, err := verifyWebhookEvent(secret, header, []byte(body), 0, now.Add(300*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.ID != "msg_sdk_fixture" || event.APIVersion != "2026-09-20" || event.Created != 1788134300 ||
+			event.Type != "balance.low" || string(event.Data.Object) != `{"balanceUsd":"0.000000001","thresholdUsd":"1","currency":"usd"}` {
+			t.Fatalf("event = %+v", event)
+		}
+	}
+	header.Set("webhook-signature", signature)
+	for _, tc := range []struct {
+		name, field, value, key, payload string
+		offset                           time.Duration
+		want                             error
+	}{
+		{"tampered bytes", "", "", secret, body + " ", 0, ErrWebhookSignature},
+		{"wrong key", "", "", "whsec_AAAA", body, 0, ErrWebhookSignature},
+		{"empty key", "", "", "whsec_", body, 0, ErrWebhookRejected},
+		{"bad base64", "", "", secret + "!", body, 0, ErrWebhookRejected},
+		{"missing ID", "webhook-id", "", secret, body, 0, ErrWebhookRejected},
+		{"different ID", "webhook-id", "msg_other", secret, body, 0, ErrWebhookSignature},
+		{"missing signature", "webhook-signature", "", secret, body, 0, ErrWebhookRejected},
+		{"bad timestamp", "webhook-timestamp", "1788134400.1", secret, body, 0, ErrWebhookRejected},
+		{"wrong version", "webhook-signature", "v2" + signature[2:], secret, body, 0, ErrWebhookSignature},
+		{"stale", "", "", secret, body, 301 * time.Second, ErrWebhookStale},
+		{"future", "", "", secret, body, -301 * time.Second, ErrWebhookStale},
+		{"forged and stale", "webhook-signature", "v1,AAAA v1,BBBB", secret, body, time.Hour, ErrWebhookSignature},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := header.Clone()
+			if tc.field != "" {
+				h.Set(tc.field, tc.value)
+			}
+			got, err := verifyWebhookEvent(tc.key, h, []byte(tc.payload), 0, now.Add(tc.offset))
+			if got != nil || !errors.Is(err, tc.want) || !errors.Is(err, ErrWebhookRejected) {
+				t.Fatalf("got %+v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyWebhookEventTask(t *testing.T) {
+	key := []byte("example-endpoint-key")
+	secret := "whsec_" + base64.StdEncoding.EncodeToString(key)
+	header := http.Header{}
+	header.Set("webhook-id", "msg_task")
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	header.Set("webhook-timestamp", ts)
+	verify := func(body string) (*WebhookEvent, error) {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte("msg_task." + ts + "." + body))
+		header.Set("webhook-signature", "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+		return VerifyWebhookEvent(secret, header, []byte(body), 0)
+	}
+	body := `{"id":"msg_task", "type":"task.succeeded","created":1788134300,"api_version":"2026-09-20","data":{"object":{"taskId":"job_1","output":{"text":"café"}}}}` + "\n"
+	event, err := verify(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var task Task
+	if err := json.Unmarshal(event.Data.Object, &task); err != nil || task.TaskID != "job_1" || task.Output == nil || task.Output.Text != "café" {
+		t.Fatalf("task = %+v, err = %v", task, err)
+	}
+	if _, err := VerifyWebhook(secret, header, []byte(body), 0); !errors.Is(err, ErrWebhookRejected) {
+		t.Fatalf("per-task verifier accepted an endpoint event: %v", err)
+	}
+	for _, invalid := range []string{"{", `{"task_id":"job_1"}`, strings.Replace(body, "msg_task", "msg_other", 1)} {
+		if _, err := verify(invalid); !errors.Is(err, ErrWebhookRejected) || errors.Is(err, ErrWebhookSignature) {
+			t.Fatalf("expected invalid signed payload, got %v", err)
+		}
 	}
 }
 
@@ -502,7 +587,7 @@ func TestGetBalance(t *testing.T) {
 			"grants":[{"id":"gr_1","name":"Launch credit","amountUsd":"5.0000",
 				"availableUsd":"2.3456","heldUsd":"0","spentUsd":"2.6544","status":"active",
 				"startsAt":"2026-09-01T00:00:00Z","expiresAt":null,
-				"modelSlugs":[],"customerMemo":"welcome","createdAt":"2026-09-01T00:00:00Z"}]}}}`)
+				"modelSlugs":[],"webOnly":true,"customerMemo":"welcome","createdAt":"2026-09-01T00:00:00Z"}]}}}`)
 
 	balance, err := api.client(t).GetBalance(context.Background())
 	if err != nil {
@@ -527,7 +612,7 @@ func TestGetBalance(t *testing.T) {
 	if balance.Funding.Credit.Version != 3 {
 		t.Errorf("credit version = %d, want 3", balance.Funding.Credit.Version)
 	}
-	if len(balance.Funding.Grants) != 1 || balance.Funding.Grants[0].ID != "gr_1" {
+	if len(balance.Funding.Grants) != 1 || balance.Funding.Grants[0].ID != "gr_1" || !balance.Funding.Grants[0].WebOnly {
 		t.Fatalf("grants = %+v", balance.Funding.Grants)
 	}
 	// An empty modelSlugs means "every model", not "no models". After decoding it must still be
@@ -560,9 +645,12 @@ func TestGetUsage(t *testing.T) {
 	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
 		"from":"2026-09-01","to":"2026-09-08","currency":"USD",
 		"totalCalls":42,"totalSpend":"3.1400",
-		"days":[{"day":"2026-09-01","calls":2,"succeeded":1,"failed":1,"spend":"0.2000"}],
+		"prepaidSpend":"3","bonusSpend":"0.1","creditSpend":"0.04",
+		"days":[{"day":"2026-09-01","calls":2,"succeeded":1,"failed":1,"spend":"0.2000",
+			"prepaidSpend":"0.1","bonusSpend":"0.09","creditSpend":"0.01"}],
 		"models":[{"model":"bytedance/seedance-2.5/text-to-video",
-			"calls":40,"succeeded":40,"failed":0,"spend":"2.9400"}]}}`)
+			"calls":40,"succeeded":40,"failed":0,"spend":"2.9400",
+			"prepaidSpend":"2.9","bonusSpend":"0.01","creditSpend":"0.03"}]}}`)
 
 	usage, err := api.client(t).GetUsage(context.Background(), UsageOptions{
 		From: "2026-09-01", To: "2026-09-08",
@@ -582,10 +670,15 @@ func TestGetUsage(t *testing.T) {
 	if usage.From != "2026-09-01" || usage.To != "2026-09-08" {
 		t.Errorf("window = [%s,%s)", usage.From, usage.To)
 	}
-	if len(usage.Days) != 1 || usage.Days[0].Failed != 1 {
+	if usage.PrepaidSpend != "3" || usage.BonusSpend != "0.1" || usage.CreditSpend != "0.04" {
+		t.Errorf("report funding = %+v", usage)
+	}
+	if len(usage.Days) != 1 || usage.Days[0].Failed != 1 || usage.Days[0].PrepaidSpend != "0.1" ||
+		usage.Days[0].BonusSpend != "0.09" || usage.Days[0].CreditSpend != "0.01" {
 		t.Errorf("days = %+v", usage.Days)
 	}
-	if len(usage.Models) != 1 || usage.Models[0].Spend != "2.9400" {
+	if len(usage.Models) != 1 || usage.Models[0].Spend != "2.9400" || usage.Models[0].PrepaidSpend != "2.9" ||
+		usage.Models[0].BonusSpend != "0.01" || usage.Models[0].CreditSpend != "0.03" {
 		t.Errorf("models = %+v", usage.Models)
 	}
 }
@@ -1224,6 +1317,80 @@ func TestTaskRecordDecodesEmbeddings(t *testing.T) {
 	}
 }
 
+func TestTaskDecisionAnswers(t *testing.T) {
+	api := newScriptedAPI(t, okData(`{"taskId":"decide","state":"succeeded","settled":true,
+		"output":{"decision":{"inputTokens":19,"answers":{
+			"visible":{"type":"noul","noul":0},
+			"color":{"type":"choice","choice":"red","confidence":0.8,"probabilities":{"red":0.8,"blue":0.2}},
+			"level":{"type":"score","score":0,"confidence":0,"legend":{"0":"low"},"probabilities":{"0":1}},
+			"area":{"type":"box","confidence":null,"box":{"top":0,"bottom":1,"left":0.2,"right":0.9}}
+		}}}}`))
+	task, err := api.client(t).GetTask(context.Background(), "decide")
+	if err != nil || task.Output == nil || task.Output.Decision == nil {
+		t.Fatalf("decision task = %+v, err = %v", task, err)
+	}
+	d := task.Output.Decision
+	if d.InputTokens != 19 || len(d.Answers) != 4 {
+		t.Fatalf("decision = %+v", d)
+	}
+	if a := d.Answers["visible"]; a.Type != "noul" || a.Noul == nil || *a.Noul != 0 || a.Score != nil {
+		t.Errorf("noul = %+v", a)
+	}
+	if a := d.Answers["color"]; a.Choice != "red" || a.Confidence == nil || *a.Confidence != 0.8 || a.Probabilities["blue"] != 0.2 {
+		t.Errorf("choice = %+v", a)
+	}
+	if a := d.Answers["level"]; a.Score == nil || *a.Score != 0 || a.Confidence == nil || *a.Confidence != 0 || a.Legend["0"] != "low" {
+		t.Errorf("score = %+v", a)
+	}
+	if a := d.Answers["area"]; a.Confidence != nil || a.Box == nil || *a.Box != (DecisionBox{Top: 0, Bottom: 1, Left: 0.2, Right: 0.9}) {
+		t.Errorf("box = %+v", a)
+	}
+}
+
+func TestTaskResultsAndBillingDetails(t *testing.T) {
+	api := newScriptedAPI(t,
+		okData(`{"maxOutputDurationSeconds":60,"pricing":[{"price":"0.1","officialFallbackPrice":"0.2"}]}`),
+		okData(`{"estimatedCost":"0.2","maxCharge":"0.2","expectedCharge":"0.1","billingRoutes":["economy","official"]}`),
+		okData(`{"taskId":"job_audio","state":"succeeded","output":{"assets":[{"stem":"vocals"},{"stem":"drums"}]},
+			"cost":"0.1","settled":true,"billingRoute":"economy","funding":{"prepaid":"0.000000001","bonus":"0.09","credit":"0.009999999"}}`),
+		okData(`{"key":"a","filename":"vocals.wav"}`),
+		okData(`{"taskId":"job_failed","state":"failed","errorCode":"content_rejected","errorReason":"minor_safety"}`),
+		okData(`{"items":[{"taskId":"job_failed","state":"failed","errorCode":"content_rejected",
+			"settled":true,"funding":{"prepaid":"0","bonus":"0"}},{"taskId":"pending","state":"running"}]}`),
+	)
+	c := api.client(t)
+	ctx := context.Background()
+	model, err := c.GetModel(ctx, "example/model")
+	if err != nil || model.MaxOutputDurationSeconds != 60 || len(model.Pricing) != 1 || model.Pricing[0].OfficialFallbackPrice != "0.2" {
+		t.Fatalf("model = %+v, err = %v", model, err)
+	}
+	quote, err := c.Quote(ctx, CreateTaskInput{Model: "example/model", Input: map[string]any{"prompt": "test"}})
+	if err != nil || quote.ExpectedCharge != "0.1" || quote.EstimatedCost != "0.2" || strings.Join(quote.BillingRoutes, ",") != "economy,official" {
+		t.Fatalf("quote = %+v, err = %v", quote, err)
+	}
+	task, err := c.GetTask(ctx, "job_audio")
+	want := TaskFundingBreakdown{Prepaid: "0.000000001", Bonus: "0.09", Credit: "0.009999999"}
+	if err != nil || task.BillingRoute != "economy" || task.Funding == nil || *task.Funding != want {
+		t.Fatalf("task = %+v, err = %v", task, err)
+	}
+	if task.Output == nil || len(task.Output.Assets) != 2 || task.Output.Assets[0].Stem != "vocals" || task.Output.Assets[1].Stem != "drums" {
+		t.Fatalf("audio = %+v", task.Output)
+	}
+	ticket, err := c.CreateDownloadURL(ctx, "job_audio", "a")
+	if err != nil || ticket.Filename != "vocals.wav" {
+		t.Fatalf("ticket = %+v, err = %v", ticket, err)
+	}
+	failedTask, err := c.GetTask(ctx, "job_failed")
+	if err != nil || failedTask.ErrorReason != "minor_safety" || failedTask.ErrorCode != ErrorCodeContentRejected {
+		t.Fatalf("failed task = %+v, err = %v", failedTask, err)
+	}
+	list, err := c.ListTasks(ctx, ListTasksOptions{})
+	if err != nil || len(list.Items) != 2 || list.Items[0].ErrorCode != ErrorCodeContentRejected || list.Items[0].Funding == nil ||
+		list.Items[0].Funding.Bonus != "0" || list.Items[0].Funding.Credit != "" || list.Items[1].Funding != nil {
+		t.Fatalf("history = %+v, err = %v", list, err)
+	}
+}
+
 // TestListTasksCarriesTheRequestID pins the field that ties a synchronous text call - made with
 // an OpenAI, Anthropic or Gemini client, not with this package - back to the task that holds its
 // charge.
@@ -1500,6 +1667,7 @@ func TestRetryAfterAppliesPositiveJitterNeverEarly(t *testing.T) {
 		{name: "seconds floor", retryAfter: "2", randVal: 0.0, wantSleep: 2 * time.Second, minExpected: 2 * time.Second},
 		{name: "seconds mid", retryAfter: "2", randVal: 0.5, wantSleep: 2200 * time.Millisecond, minExpected: 2 * time.Second},
 		{name: "seconds ceil", retryAfter: "2", randVal: 1.0, wantSleep: 2400 * time.Millisecond, minExpected: 2 * time.Second},
+		{name: "retry ceiling", retryAfter: "30", randVal: 1.0, wantSleep: 30 * time.Second, minExpected: 30 * time.Second},
 		{name: "http-date mid", retryAfter: httpDate3s, randVal: 0.5, wantSleep: 3300 * time.Millisecond, minExpected: 3 * time.Second},
 		{name: "clamps negative rand", retryAfter: "2", randVal: -0.5, wantSleep: 2 * time.Second, minExpected: 2 * time.Second},
 		{name: "clamps high rand", retryAfter: "2", randVal: 2.0, wantSleep: 2400 * time.Millisecond, minExpected: 2 * time.Second},
@@ -1559,6 +1727,44 @@ func TestRetryAfterAppliesPositiveJitterNeverEarly(t *testing.T) {
 				t.Errorf("sleep = %v, want %v", sleeps[0], tc.wantSleep)
 			}
 		})
+	}
+}
+
+func TestConcurrencyLimitRetriesSameSubmission(t *testing.T) {
+	api := newScriptedAPI(t,
+		failed(429, 42901, "", map[string]string{"Retry-After": "10"}),
+		scripted{status: 202, body: okData(`{"taskId":"job_1","state":"queued"}`).body},
+	)
+	got, err := api.client(t).CreateTask(context.Background(), CreateTaskInput{
+		Model: "example/model", Input: map[string]any{"prompt": "test"},
+	}, "same-key", CreateTaskOptions{})
+	if err != nil || got.TaskID != "job_1" {
+		t.Fatalf("create = %+v, err = %v", got, err)
+	}
+	seen := api.requests()
+	if len(seen) != 2 || seen[0].body != seen[1].body || seen[0].header.Get("Idempotency-Key") != "same-key" || seen[1].header.Get("Idempotency-Key") != "same-key" {
+		t.Fatal("the retry must use the original request and idempotency key")
+	}
+	if api.sleepCount() != 1 || api.sleeps[0] < 10*time.Second || api.sleeps[0] > 12*time.Second {
+		t.Fatalf("unexpected concurrency backoff: %v", api.sleeps)
+	}
+}
+
+func TestConcurrencyLimitPreservesRetryAfterOutsideBudget(t *testing.T) {
+	for _, seconds := range []int{10, 31} {
+		api := newScriptedAPI(t, failed(429, 42901, "", map[string]string{"Retry-After": strconv.Itoa(seconds)}))
+		ctx := context.Background()
+		if seconds == 10 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+		}
+		_, err := api.client(t).GetTask(ctx, "job_1")
+		var e *APIError
+		if !errors.As(err, &e) || e.Code != CodeConcurrencyLimit || !e.Retryable() || e.RetryAfter != time.Duration(seconds)*time.Second ||
+			e.RequestID != "req_fail" || api.sleepCount() != 0 || len(api.requests()) != 1 {
+			t.Fatalf("Retry-After %d: got %v, sleeps %v", seconds, err, api.sleeps)
+		}
 	}
 }
 

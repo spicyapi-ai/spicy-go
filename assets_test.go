@@ -529,6 +529,7 @@ func TestGetAssetUsageReadsThePlanAndScope(t *testing.T) {
 
 const characterJSON = `{"id":"ety_1","kind":"character","name":"Mia","note":"","coverAssetId":"ast_2",
 	"cover":{"id":"ast_2","uri":"spicy://a/ast_2"},
+	"voiceAssetId":"ast_voice","voiceAsset":{"id":"ast_voice","kind":"audio","uri":"spicy://a/ast_voice"},
 	"assets":[{"id":"ast_2","uri":"spicy://a/ast_2"},{"id":"ast_1","uri":"spicy://a/ast_1"}],
 	"count":2,"createdAt":"2026-10-12T10:00:00Z","updatedAt":"2026-10-12T10:00:00Z"}`
 
@@ -555,6 +556,9 @@ func TestCharactersAreListedAndReadWithTheirImagesInOrder(t *testing.T) {
 	if mia.Cover == nil || mia.Cover.ID != "ast_2" {
 		t.Errorf("cover = %+v", mia.Cover)
 	}
+	if mia.VoiceAssetID != "ast_voice" || mia.VoiceAsset == nil || mia.VoiceAsset.URI != "spicy://a/ast_voice" {
+		t.Errorf("voice = %+v", mia.VoiceAsset)
+	}
 
 	seen := api.requests()
 	if seen[0].uri != "/assets/entities?assetId=ast_1&limit=10" {
@@ -567,13 +571,13 @@ func TestCharactersAreListedAndReadWithTheirImagesInOrder(t *testing.T) {
 
 func TestACharacterWithoutImagesHasANilCover(t *testing.T) {
 	api := newScriptedAPI(t, okData(`{"id":"ety_2","kind":"character","name":"Empty","note":"",
-		"coverAssetId":"","cover":null,"assets":[],"count":0,
+		"coverAssetId":"","cover":null,"voicePresetId":"sample","assets":[],"count":0,
 		"createdAt":"2026-10-12T10:00:00Z","updatedAt":"2026-10-12T10:00:00Z"}`))
 	empty, err := api.client(t).GetCharacter(context.Background(), "ety_2")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if empty.Cover != nil || len(empty.URIs()) != 0 {
+	if empty.Cover != nil || len(empty.URIs()) != 0 || empty.VoicePresetID != "sample" || empty.VoiceAsset != nil {
 		t.Errorf("character = %+v", empty)
 	}
 }
