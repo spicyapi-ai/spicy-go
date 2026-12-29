@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use the SpicyAPI Go SDK in your work, please cite this software."
+type: software
+title: "SpicyAPI Go SDK"
+authors:
+  - name: SpicyAPI
+    website: https://spicyapi.ai
+url: https://spicyapi.ai
+repository-code: https://github.com/spicyapi-ai/spicy-go
+license: MIT

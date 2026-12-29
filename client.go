@@ -48,9 +48,11 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -826,18 +828,21 @@ func New(opts Options) (*Client, error) {
 		return nil, errors.New("spicy: SPICY_API_KEY is required")
 	}
 
-	base := opts.BaseURL
-	if base == "" {
+	base := strings.TrimSpace(opts.BaseURL)
+	if opts.BaseURL == "" {
 		base = APIBaseURL
 	}
 	parsed, err := url.Parse(base)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("spicy: BaseURL must be an absolute URL, got %q", base)
+	if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" {
+		return nil, errors.New("spicy: BaseURL must be an absolute URL")
+	}
+	if parsed.User != nil || strings.ContainsAny(base, "?#") {
+		return nil, errors.New("spicy: BaseURL must not include credentials, a query or a fragment")
 	}
 	// The API key is a bearer credential, and http hands it over in the clear. Loopback is the
 	// exception: that is local development and never touches a network.
 	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback(parsed.Hostname())) {
-		return nil, fmt.Errorf("spicy: BaseURL must use HTTPS; HTTP is allowed only for loopback, got %q", base)
+		return nil, errors.New("spicy: BaseURL must use HTTPS; HTTP is allowed only for loopback")
 	}
 
 	client := &Client{
@@ -1003,8 +1008,16 @@ func (c *Client) Quote(ctx context.Context, input CreateTaskInput) (*Quote, erro
 	if err := c.do(ctx, request{method: http.MethodPost, path: "/jobs/quote", body: body, replayable: true, out: out}); err != nil {
 		return nil, err
 	}
+	if out.Currency != "USD" || strings.TrimSpace(out.QuoteID) == "" ||
+		!usdAmount.MatchString(out.EstimatedCost) || !usdAmount.MatchString(out.MaxCharge) ||
+		(out.ExpectedCharge != "" && !usdAmount.MatchString(out.ExpectedCharge)) {
+		return nil, errors.New("spicy: expected a valid USD quote")
+	}
 	return out, nil
 }
+
+// Validate the decimal representation without rounding through a float.
+var usdAmount = regexp.MustCompile("^[0-9]+([.][0-9]{1,9})?$")
 
 // CreateTaskOptions carries the optional header that accompanies a submission.
 type CreateTaskOptions struct {
@@ -1092,6 +1105,12 @@ func (c *Client) CreateTask(
 	}
 	if len(input.Input) == 0 {
 		return nil, errors.New("spicy: input.Input is required")
+	}
+	if input.ExpectedCost != "" && !usdAmount.MatchString(input.ExpectedCost) {
+		return nil, errors.New("spicy: ExpectedCost must be a non-negative USD decimal with at most nine fractional digits")
+	}
+	if input.QuoteID != "" && strings.TrimSpace(input.QuoteID) == "" {
+		return nil, errors.New("spicy: QuoteID must not be blank")
 	}
 	key := strings.TrimSpace(idempotencyKey)
 	if key == "" {
@@ -1759,8 +1778,8 @@ func (c *Client) putUpload(ctx context.Context, ticket *UploadTicket, body io.Re
 // error message.
 const redactedURLPlaceholder = "<presigned URL redacted>"
 
-// redactedError renders a failure without the URL it failed against, while
-// keeping the cause reachable for errors.Is and errors.As.
+// redactedError omits sensitive request values while retaining a safe cause
+// for errors.Is and errors.As.
 type redactedError struct {
 	text  string
 	cause error
@@ -1768,8 +1787,8 @@ type redactedError struct {
 
 func (e *redactedError) Error() string { return e.text }
 
-// Unwrap exposes the cause from **below** the *url.Error rather than the
-// *url.Error itself. errors.Is(err, context.DeadlineExceeded) keeps working —
+// For a signed upload, Unwrap exposes the cause below the *url.Error.
+// errors.Is(err, context.DeadlineExceeded) keeps working —
 // which is what a caller needs after a ten minute upload budget runs out — and
 // the signed URL is gone from the chain instead of sitting one errors.As away
 // from someone's log line.
@@ -2215,11 +2234,24 @@ type request struct {
 // do performs a request, decodes the envelope and retries what is worth
 // retrying.
 func (c *Client) do(ctx context.Context, spec request) error {
+	redact := func(text string) string { return strings.ReplaceAll(text, c.apiKey, "[REDACTED]") }
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		status, header, body, err := c.attempt(ctx, spec)
 		if err != nil {
 			if ctx.Err() != nil || !spec.replayable || attempt >= c.maxRetries {
-				return fmt.Errorf("spicy: %s %s: %w", spec.method, spec.path, err)
+				wrapped := fmt.Errorf("spicy: %s %s: %w", spec.method, spec.path, err)
+				if strings.Contains(wrapped.Error(), c.apiKey) {
+					// Keep cancellation and timeout causes, skipping any wrapper that echoes the key.
+					cause := err
+					for cause != nil && strings.Contains(cause.Error(), c.apiKey) {
+						cause = errors.Unwrap(cause)
+					}
+					return &redactedError{text: redact(wrapped.Error()), cause: cause}
+				}
+				return wrapped
 			}
 			if waitErr := c.sleep(ctx, c.backoff(attempt, 0)); waitErr != nil {
 				return waitErr
@@ -2246,7 +2278,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 			}
 			return &APIError{
 				Status:     status,
-				Message:    fmt.Sprintf("response was not the SpicyAPI envelope: %s", snippet(body)),
+				Message:    fmt.Sprintf("response was not the SpicyAPI envelope: %s", snippet(body, c.apiKey)),
 				RetryAfter: retryAfter,
 			}
 		}
@@ -2266,10 +2298,10 @@ func (c *Client) do(ctx context.Context, spec request) error {
 			return &APIError{
 				Status:     status,
 				Code:       env.Code,
-				Message:    env.Msg,
-				RequestID:  env.RequestID,
+				Message:    redact(env.Msg),
+				RequestID:  redact(env.RequestID),
 				RetryAfter: retryAfter,
-				Reason:     failureReason(env.Data),
+				Reason:     redact(failureReason(env.Data)),
 			}
 		}
 
@@ -2284,7 +2316,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 				Status:    status,
 				Code:      env.Code,
 				Message:   "successful envelope carried no data",
-				RequestID: env.RequestID,
+				RequestID: redact(env.RequestID),
 			}
 		}
 		if err := json.Unmarshal(env.Data, spec.out); err != nil {
@@ -2471,11 +2503,12 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 
 // snippet renders the start of an unexpected body on one line, so that an edge
 // network's HTML page is readable in a log without flooding it.
-func snippet(body []byte) string {
+func snippet(body []byte, key string) string {
+	// Scrub before shortening the diagnostic so a truncated key is never exposed.
 	const limit = 200
-	if len(body) > 4*limit {
-		body = body[:4*limit]
-	}
+	body = body[:min(len(body), 4*limit+len(key))]
+	body = bytes.ReplaceAll(body, []byte(key), []byte("[REDACTED]"))
+	body = body[:min(len(body), 4*limit)]
 	runes := []rune(strings.Join(strings.Fields(string(body)), " "))
 	if len(runes) == 0 {
 		return "(empty body)"
@@ -2489,8 +2522,8 @@ func snippet(body []byte) string {
 
 // isLoopback reports whether a host is this machine.
 func isLoopback(host string) bool {
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	return host == "localhost" || host == "::1" || strings.HasPrefix(host, "127.")
+	ip, err := netip.ParseAddr(host)
+	return strings.EqualFold(host, "localhost") || (err == nil && ip.IsLoopback())
 }
 
 // acceptedUploadTypes is the closed set the upload ticket endpoint takes.

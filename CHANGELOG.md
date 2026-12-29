@@ -72,21 +72,15 @@
 
 ### Module path
 
-The repository moved to the `spicyapi-ai` GitHub organization, and the module path moved with it:
-
-```
-github.com/Spicy-API/spicy-go   ->   github.com/spicyapi-ai/spicy-go
-```
-
-v0.1.x stays available under the old path, but every release from this one on exists only under
-the new one. To upgrade, change the import path and fetch the new module:
+The module moved to the `spicyapi-ai` GitHub organization. To upgrade from v0.1.x, change
+your imports to `github.com/spicyapi-ai/spicy-go` and run:
 
 ```bash
 go get github.com/spicyapi-ai/spicy-go@v0.2.0
+go mod tidy
 ```
 
-then replace `github.com/Spicy-API/spicy-go` with `github.com/spicyapi-ai/spicy-go` in your imports
-and run `go mod tidy`. The package name is still `spicy`, so no other line changes.
+The package name remains `spicy`.
 
 ### Added
 

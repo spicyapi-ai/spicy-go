@@ -1350,7 +1350,7 @@ func TestTaskDecisionAnswers(t *testing.T) {
 func TestTaskResultsAndBillingDetails(t *testing.T) {
 	api := newScriptedAPI(t,
 		okData(`{"maxOutputDurationSeconds":60,"pricing":[{"price":"0.1","officialFallbackPrice":"0.2"}]}`),
-		okData(`{"estimatedCost":"0.2","maxCharge":"0.2","expectedCharge":"0.1","billingRoutes":["economy","official"]}`),
+		okData(`{"quoteId":"q_1","currency":"USD","estimatedCost":"0.2","maxCharge":"0.2","expectedCharge":"0.1","billingRoutes":["economy","official"]}`),
 		okData(`{"taskId":"job_audio","state":"succeeded","output":{"assets":[{"stem":"vocals"},{"stem":"drums"}]},
 			"cost":"0.1","settled":true,"billingRoute":"economy","funding":{"prepaid":"0.000000001","bonus":"0.09","credit":"0.009999999"}}`),
 		okData(`{"key":"a","filename":"vocals.wav"}`),

@@ -4,7 +4,7 @@
 
 **Official Go SDK for [SpicyAPI](https://spicyapi.ai)** — image, video, audio and text models behind one API.
 
-[Get a key](https://spicyapi.ai) · [Models](https://spicyapi.ai/models) · [Docs](https://docs.spicyapi.ai) · [Status](https://status.spicyapi.ai)
+[Get a key](https://spicyapi.ai) · [Models](https://spicyapi.ai/models) · [Docs](https://spicyapi.ai/docs) · [Status](https://status.spicyapi.ai)
 
 </div>
 
@@ -116,7 +116,7 @@ check `final.State`.
 
 ## Start from a local file
 
-Image-to-video, face swap and image editing need your material on our side first. Upload returns a
+Image-to-video generation and image editing need your material on our side first. Upload returns a
 `spicy://` URI; that is what goes into `Input`.
 
 ```go
@@ -366,7 +366,7 @@ server.
 
 ## Links
 
-- [Documentation](https://docs.spicyapi.ai)
+- [Documentation](https://spicyapi.ai/docs)
 - [API reference](https://docs.spicyapi.ai/docs/api-reference)
 
 ---
