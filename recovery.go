@@ -88,7 +88,8 @@ type CreateError struct {
 	// confirmed that this submission left nothing to pay for. While it is true a
 	// task may exist and be billed, so keep IdempotencyKey: for 24 hours, the
 	// same request with the same key and the same API key returns the original
-	// task instead of creating a second one.
+	// task instead of creating a second one. It covers one call: when that
+	// resend is refused, the task from the first call may still exist.
 	OutcomeUnknown bool
 	// Err is the failure itself.
 	Err error
@@ -98,6 +99,10 @@ func (e *CreateError) Error() string {
 	switch {
 	case e.TaskID != "":
 		return fmt.Sprintf("%v; %s", e.Err, createdAdvice(e.TaskID))
+	case e.OutcomeUnknown && stillProcessing(e.Err):
+		return fmt.Sprintf("%v; an earlier request with this key is still being processed: wait for Retry-After, then "+
+			"send the same request again with the same idempotency key %q to get its task without paying twice",
+			e.Err, e.IdempotencyKey)
 	case e.OutcomeUnknown:
 		return fmt.Sprintf("%v; the task may have been created: send the same request again with the same "+
 			"idempotency key %q to get the original task back without paying twice", e.Err, e.IdempotencyKey)
@@ -213,9 +218,11 @@ func (s *submission) accepted(taskID *string, path string) error {
 // nothing to pay for. Only the service itself can say so, which takes its
 // complete envelope: a proxy's own error page, whatever its status, says nothing
 // about what happened behind it. A 408 and every 5xx leave it open too, except
-// for the two codes that settle it.
-func nothingOwed(status int, env envelope) bool {
-	if env.Msg == "" || env.RequestID == "" {
+// for the two codes that settle it, and so does a 409 with Retry-After: an
+// earlier request under the same key is still being processed and may be about to
+// create the task.
+func nothingOwed(status int, header http.Header, env envelope) bool {
+	if env.Msg == "" || env.RequestID == "" || (status == http.StatusConflict && header.Get("Retry-After") != "") {
 		return false
 	}
 	switch env.Code {
@@ -224,6 +231,13 @@ func nothingOwed(status int, env envelope) bool {
 	}
 	class := codeClass(env.Code)
 	return class/100 == 4 && class != http.StatusRequestTimeout && (status == class || status/100 == 2)
+}
+
+// stillProcessing reports a 409 that asks to wait, as opposed to a key that is
+// bound to a different request.
+func stillProcessing(err error) bool {
+	refusal, ok := err.(*APIError)
+	return ok && refusal.Status == http.StatusConflict && refusal.RetryAfter > 0
 }
 
 // codeClass is the HTTP status a business code belongs to: 403 for 403 and 40310.

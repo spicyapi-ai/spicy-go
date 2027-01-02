@@ -2311,7 +2311,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 		}
 
 		if status/100 != 2 || env.Code != CodeSuccess {
-			if spec.submission != nil && nothingOwed(status, env) {
+			if spec.submission != nil && nothingOwed(status, header, env) {
 				*spec.submission = earlier
 			}
 			// A server that asks for a longer wait than this call can give gets its answer handed

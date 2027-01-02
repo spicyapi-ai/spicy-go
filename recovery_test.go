@@ -125,6 +125,10 @@ func TestFailedSubmissionKeepsKeyAndTellsWhetherATaskMayExist(t *testing.T) {
 		{"2xx with one unreadable field", -1, []answer{envelopeAnswer(202, okData(`{"deadlineAt":"soon","taskId":"job_1"}`).body, nil)}, true, "job_1", 1},
 		{"Location on a refusal", -1, []answer{envelopeAnswer(500, failed(500, 500, "", nil).body, jobLocation)}, true, "", 1},
 
+		{"409 while the first request is processed", 2,
+			[]answer{envelopeAnswer(409, failed(409, 409, "", nil).body, map[string]string{"Retry-After": "2"})}, true, "", 1},
+
+		{"409 key of another request", 2, []answer{refuse(409, 409)}, false, "", 1},
 		{"400", 2, []answer{refuse(400, 400)}, false, "", 1},
 		{"401", 2, []answer{refuse(401, 401)}, false, "", 1},
 		{"402 balance", 2, []answer{refuse(402, CodeInsufficientBalance)}, false, "", 1},
@@ -233,6 +237,23 @@ func TestLostBodyIsRecoveredBySameKeyResend(t *testing.T) {
 func TestAcceptedTaskIsNamedByLocationWhenTheBodyOmitsIt(t *testing.T) {
 	client, _ := answering(t, Options{}, envelopeAnswer(202, okData(`{"state":"queued"}`).body, jobLocation))
 	out, err := client.CreateTask(context.Background(), recoveryInput, recoveryKey, CreateTaskOptions{})
+	if err != nil || out.TaskID != "job_1" {
+		t.Fatalf("got %+v, %v", out, err)
+	}
+}
+
+// A resend can overtake the request it repeats. The answer is then to wait, not to take a new key.
+func TestResendThatOvertakesTheFirstRequestIsToldToWait(t *testing.T) {
+	busy := envelopeAnswer(409, failed(409, 409, "", nil).body, map[string]string{"Retry-After": "2"})
+	client, _ := answering(t, Options{}, busy, envelopeAnswer(202, okData(acceptedJob).body, jobLocation))
+	_, err := client.CreateTask(context.Background(), recoveryInput, recoveryKey, CreateTaskOptions{})
+	var failure *CreateError
+	var refusal *APIError
+	if !errors.As(err, &failure) || !failure.OutcomeUnknown || !errors.As(err, &refusal) || refusal.RetryAfter != 2*time.Second ||
+		!strings.Contains(err.Error(), "wait for Retry-After") {
+		t.Fatalf("got %+v, %v", failure, err)
+	}
+	out, err := client.CreateTask(context.Background(), recoveryInput, failure.IdempotencyKey, CreateTaskOptions{})
 	if err != nil || out.TaskID != "job_1" {
 		t.Fatalf("got %+v, %v", out, err)
 	}

@@ -342,6 +342,8 @@ shared by three different business codes**, so the status alone is not enough to
 | `40309` | the account has not confirmed its owner is at least 18 (`ErrAdultConfirmationRequired`) | confirm it in your account |
 | `40310` | the account's email address is not verified yet (`ErrEmailNotVerified`) | open the verification link; the same key then works |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
+| `409` | with `Retry-After`: an earlier request with this key is still being processed; without: the key belongs to a different request | wait, then resend with the same key; for a genuinely new request use a new key |
+| `429` | too many requests | wait for `RetryAfter`, then resend with the same idempotency key |
 | `42901` | account concurrency limit reached | replayable requests retry with the same key when `Retry-After` fits the 30-second limit and your context |
 | `503` | a dependency is briefly unavailable | back off by `RetryAfter` |
 | `50301` | no usable deployment or price right now | refresh the catalogue, do not hammer |
@@ -386,6 +388,10 @@ log.Println(final.State, final.Cost)
 - `OutcomeUnknown` is `false` only when nothing was sent, or the service confirmed that there is
   nothing to pay for. While it is `true`, keep the key: for 24 hours, with the same API key and the same model, input and
   callback URL, it returns the original task.
+- It covers one call. If the resend itself is refused, for example with a `401`, the first task may
+  still exist: fix the cause and resend under the same key.
+- A `409` with `Retry-After` means that an earlier request with this key is still being processed.
+  Wait that long, then resend under the same key.
 - `CreateError.TaskID` is set when the response was damaged but still named the task. Read that task
   with `GetTask` instead of resending.
 - `RetryTask` is a paid call too and fails in the same way.
