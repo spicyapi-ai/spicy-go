@@ -62,6 +62,9 @@ final, err := client.WaitForTerminal(ctx, task.TaskID, spicy.WaitOptions{})
 if err != nil {
     return err
 }
+if final.State != spicy.StateSucceeded {
+    log.Printf("task %s ended %s: %s", final.TaskID, final.State, final.ErrorMessage)
+}
 for _, asset := range final.ReadyAssets() {
     log.Println(asset.URL)
 }
@@ -331,12 +334,63 @@ shared by three different business codes**, so the status alone is not enough to
 | --- | --- | --- |
 | `40003` | uploaded bytes do not match their ticket | upload again |
 | `40004` | no deployment serves that parameter combination | change the named parameter |
-| `40310` | the account's email address is not verified yet | open the verification link; the same key then works |
+| `40201` | the balance does not cover the estimate (`ErrInsufficientBalance`) | top up, then submit again |
+| `40202` | a spending limit on the key or account is used up (`ErrSpendCapReached`) | raise the limit or wait for it to reset |
+| `40301` | this key is limited to other models (`ErrModelNotAllowed`) | allow the model on the key, or use another key |
+| `40302` | the calling IP is not on the key's allow list (`ErrIPNotAllowed`) | add the IP, or call from an allowed one |
+| `40303` | the service is not available in this region (`ErrRegionBlocked`) | nothing to retry |
+| `40309` | the account has not confirmed its owner is at least 18 (`ErrAdultConfirmationRequired`) | confirm it in your account |
+| `40310` | the account's email address is not verified yet (`ErrEmailNotVerified`) | open the verification link; the same key then works |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
 | `42901` | account concurrency limit reached | replayable requests retry with the same key when `Retry-After` fits the 30-second limit and your context |
 | `503` | a dependency is briefly unavailable | back off by `RetryAfter` |
 | `50301` | no usable deployment or price right now | refresh the catalogue, do not hammer |
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |
+
+The named errors work with `errors.Is`, and `ErrPermission` matches every `403`. A `402` or `403` is
+never retried for you: nothing changes until someone acts.
+
+## When a call fails halfway
+
+An error does not always mean that nothing was created. Every failed submission carries the key it
+was sent with, and every interrupted wait carries the task ID, so a paid result is never out of
+reach:
+
+```go
+created, err := client.CreateTask(ctx, request, key, spicy.CreateTaskOptions{})
+
+var failed *spicy.CreateError
+if errors.As(err, &failed) && failed.OutcomeUnknown {
+    // The task may exist. The same request with the same key returns it instead of a second one.
+    retryCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+    defer cancel()
+    created, err = client.CreateTask(retryCtx, request, failed.IdempotencyKey, spicy.CreateTaskOptions{})
+}
+if err != nil {
+    return err
+}
+
+final, err := client.WaitForTerminal(ctx, created.TaskID, spicy.WaitOptions{})
+
+var stopped *spicy.WaitError
+if errors.As(err, &stopped) {
+    // Still running and billed as usual. Save the ID and wait again later; do not resubmit.
+    log.Println("resume later:", stopped.TaskID)
+}
+if err != nil {
+    return err
+}
+log.Println(final.State, final.Cost)
+```
+
+- `OutcomeUnknown` is `false` only when nothing was sent, or the service confirmed that there is
+  nothing to pay for. While it is `true`, keep the key: for 24 hours, with the same API key and the same model, input and
+  callback URL, it returns the original task.
+- `CreateError.TaskID` is set when the response was damaged but still named the task. Read that task
+  with `GetTask` instead of resending.
+- `RetryTask` is a paid call too and fails in the same way.
+- A cancelled context or a passed deadline still matches `context.Canceled` or
+  `context.DeadlineExceeded` with `errors.Is`. Test with `errors.Is`, not `==`.
 
 ## Two things that will save you money
 

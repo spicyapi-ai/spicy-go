@@ -160,12 +160,21 @@ const (
 //	       combination of settings right now. Not retryable: change the
 //	       parameter named in the message, or pick another model. Waiting
 //	       does not help, and nothing was created or held.
+//	40201  the balance does not cover the estimate. Nothing was created. Top
+//	       up, then submit again.
+//	40202  a spending limit set on the key or the account is used up. Nothing
+//	       was created. Raise the limit or wait for it to reset.
+//	40301  this API key is limited to other models.
+//	40302  the calling IP is not on this API key's allow list.
+//	40303  the service is not available where the request came from.
+//	40309  the account has not confirmed that its owner is at least 18.
 //	40310  the account has not verified its email address yet, so its keys
 //	       cannot run models. Not retryable from code: open the verification
 //	       link sent at sign-up, or send a new one from the Console. The same
 //	       key works as soon as the address is verified.
 //	40901  the quote expired, or the request or price changed since it was
-//	       signed. Quote again, then resubmit.
+//	       signed. Nothing was created. Quote again, then resubmit under the
+//	       same idempotency key.
 //	42901  the account's concurrency limit was reached. Honour Retry-After
 //	       and reuse the same idempotency key.
 //	503    a supporting dependency is briefly unavailable. Retryable; honour
@@ -182,17 +191,21 @@ const (
 // is the reason this client reads the business code first and the status
 // second.
 const (
-	CodeSuccess                = 200
-	CodeUploadMismatch         = 40003
-	CodeUnsupportedCombination = 40004
-	CodeInsufficientBalance    = 40201
-	CodeSpendCapReached        = 40202
-	CodeEmailNotVerified       = 40310
-	CodeQuoteRejected          = 40901
-	CodeConcurrencyLimit       = 42901
-	CodeDependencyUnavailable  = 503
-	CodeModelUnavailable       = 50301
-	CodeGenerationRefunded     = 50302
+	CodeSuccess                   = 200
+	CodeUploadMismatch            = 40003
+	CodeUnsupportedCombination    = 40004
+	CodeInsufficientBalance       = 40201
+	CodeSpendCapReached           = 40202
+	CodeModelNotAllowed           = 40301
+	CodeIPNotAllowed              = 40302
+	CodeRegionBlocked             = 40303
+	CodeAdultConfirmationRequired = 40309
+	CodeEmailNotVerified          = 40310
+	CodeQuoteRejected             = 40901
+	CodeConcurrencyLimit          = 42901
+	CodeDependencyUnavailable     = 503
+	CodeModelUnavailable          = 50301
+	CodeGenerationRefunded        = 50302
 )
 
 // retryableHTTP holds the statuses worth another attempt when the response
@@ -220,7 +233,9 @@ type envelope struct {
 }
 
 // APIError is a rejected call: an HTTP status, the business code to branch on,
-// and the request ID to quote to support. Recover it with errors.As.
+// and the request ID to quote to support. Recover it with errors.As, or test it
+// against the Err* sentinels with errors.Is. When it ended a paid call or a
+// wait, errors.As also finds that call's *CreateError or *WaitError.
 type APIError struct {
 	// Status is the HTTP status. It is 0 when no response was parsed.
 	Status int
@@ -241,9 +256,16 @@ type APIError struct {
 	// received, so keep a default branch and treat an unknown one like an
 	// empty one.
 	Reason string
+
+	// details is the *CreateError or *WaitError of the call this error ended.
+	// It wraps the same error without this field, so neither leads back here.
+	details error
 }
 
 func (e *APIError) Error() string {
+	if e.details != nil {
+		return e.details.Error()
+	}
 	parts := []string{fmt.Sprintf("spicy: %s", e.Message)}
 	if e.Code != 0 {
 		parts = append(parts, fmt.Sprintf("code %d", e.Code))
@@ -284,8 +306,8 @@ type WaitTimeoutError struct {
 
 func (e *WaitTimeoutError) Error() string {
 	return fmt.Sprintf(
-		"spicy: task %s did not finish within the local %s deadline (last state %q); its remote state is unknown",
-		e.TaskID, e.Timeout, e.LastState,
+		"spicy: task %s did not finish within the local %s deadline (last state %q); its remote state is unknown; %s",
+		e.TaskID, e.Timeout, e.LastState, createdAdvice(e.TaskID),
 	)
 }
 
@@ -1094,6 +1116,9 @@ func NewIdempotencyKey() (string, error) {
 // again — is a second generation and a second charge. Reuse the same value for
 // every attempt at the same logical submission: for 24 hours, and for this API
 // key, a repeat returns the original task instead of creating another.
+//
+// Once the local checks pass, errors.As finds a *CreateError on every failure,
+// with the key that was sent and whether a task may exist after all.
 func (c *Client) CreateTask(
 	ctx context.Context,
 	input CreateTaskInput,
@@ -1151,29 +1176,13 @@ func (c *Client) CreateTask(
 	}
 
 	// The two status codes return two different shapes (200 a complete task record, 202 an
-	// acceptance receipt), so take the raw bytes first and decide how to decode once the status is
-	// known.
-	var data json.RawMessage
-	var status int
-	if err := c.do(ctx, request{
-		method:  http.MethodPost,
-		path:    path,
-		body:    input,
-		headers: headers,
-		// Automatic retry is only safe under an idempotency key: the server folds a repeated key
-		// back onto the original task, so one piece of network turbulence does not become a second
-		// generation and a second charge.
-		replayable: true,
-		out:        &data,
-		timeout:    timeout,
-		status:     &status,
-	}); err != nil {
-		return nil, err
-	}
-
+	// acceptance receipt), so submit hands back the raw bytes along with the status.
 	out := &CreateTaskResult{}
-	if err := json.Unmarshal(data, out); err != nil {
-		return nil, fmt.Errorf("spicy: decoding the %s response: %w", path, err)
+	data, status, err := c.submit(ctx, request{
+		path: path, body: input, headers: headers, timeout: timeout,
+	}, key, out, &out.TaskID)
+	if err != nil {
+		return nil, err
 	}
 	if status == http.StatusOK {
 		// A 200 only appears when the wait reached a terminal state, and its body is the same task
@@ -1181,7 +1190,8 @@ func (c *Client) CreateTask(
 		// and expired are terminal too; read Task.State.
 		task := &Task{}
 		if err := json.Unmarshal(data, task); err != nil {
-			return nil, fmt.Errorf("spicy: decoding the %s task record: %w", path, err)
+			accepted := submission{taskID: out.TaskID}
+			return nil, accepted.failed(key, fmt.Errorf("spicy: decoding the %s task record: %w", path, err))
 		}
 		// Do not attach a still-running record to Task. The contract says a 200 is necessarily
 		// terminal, so this should never trigger; but Task promises "a complete terminal record"
@@ -1237,6 +1247,10 @@ type WaitOptions struct {
 // A local timeout is not a verdict: it returns *WaitTimeoutError, and the
 // generation is still running on our side. Keep the task ID and reconcile it
 // later, or use a callback URL instead of waiting.
+//
+// The same holds when the context ends, a poll is refused or the network fails:
+// the returned Task is nil, and errors.As finds a *WaitError with the task ID on
+// every one of these errors, the local timeout included.
 func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOptions) (*Task, error) {
 	if strings.TrimSpace(taskID) == "" {
 		return nil, errors.New("spicy: taskID is required")
@@ -1293,8 +1307,8 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 //
 // Three cases hide behind one failed GetTask, and they are not interchangeable:
 //
-//   - the caller cancelled. That is the caller's own error; hand it back
-//     unchanged.
+//   - the caller cancelled. That is the caller's own error; hand it back with
+//     the task ID on it.
 //   - our local wait budget ran out. That is *WaitTimeoutError, which carries
 //     the task ID — the only thing that lets the caller reconcile a generation
 //     that is still running and still being charged for.
@@ -1318,7 +1332,7 @@ func (c *Client) waitError(
 ) error {
 	switch {
 	case ctx.Err() != nil:
-		return err
+		return attach(err, &WaitError{TaskID: taskID, Err: err})
 	case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
 		return &WaitTimeoutError{TaskID: taskID, Timeout: timeout, LastState: lastState}
 	case errors.Is(err, context.DeadlineExceeded):
@@ -1329,7 +1343,7 @@ func (c *Client) waitError(
 		// into ten minutes of silence. The Python and Java clients agree.
 		return nil
 	default:
-		return err
+		return attach(err, &WaitError{TaskID: taskID, Err: err})
 	}
 }
 
@@ -1342,6 +1356,9 @@ func (c *Client) waitError(
 // retrying a succeeded task returns 404 with no way to tell it from a task
 // that was never there. Retention is inherited from the source, so one family
 // of tasks never ends up with two different expiry times.
+//
+// It is a paid call like CreateTask: reuse the same idempotencyKey for every
+// attempt at the same retry, and errors.As finds a *CreateError on a failure.
 func (c *Client) RetryTask(ctx context.Context, taskID, idempotencyKey string) (*RetryTaskResult, error) {
 	if strings.TrimSpace(taskID) == "" {
 		return nil, errors.New("spicy: taskID is required")
@@ -1351,14 +1368,11 @@ func (c *Client) RetryTask(ctx context.Context, taskID, idempotencyKey string) (
 		return nil, errors.New("spicy: an Idempotency-Key is required; see NewIdempotencyKey")
 	}
 	out := &RetryTaskResult{}
-	if err := c.do(ctx, request{
-		method:     http.MethodPost,
-		path:       "/jobs/retry",
-		body:       map[string]string{"taskId": taskID},
-		headers:    map[string]string{"Idempotency-Key": key},
-		replayable: true,
-		out:        out,
-	}); err != nil {
+	if _, _, err := c.submit(ctx, request{
+		path:    "/jobs/retry",
+		body:    map[string]string{"taskId": taskID},
+		headers: map[string]string{"Idempotency-Key": key},
+	}, key, out, &out.TaskID); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -2229,6 +2243,8 @@ type request struct {
 	// statuses, and the status is the discriminator the contract defines —
 	// sniffing the JSON shape instead would guess.
 	status *int
+	// submission, when set, collects what a paid call learned about its task.
+	submission *submission
 }
 
 // do performs a request, decodes the envelope and retries what is worth
@@ -2239,7 +2255,18 @@ func (c *Client) do(ctx context.Context, spec request) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// A paid attempt may have created its task from the moment it is sent; only a clear answer
+		// takes that back, and only for this attempt.
+		var earlier submission
+		if spec.submission != nil {
+			earlier = *spec.submission
+		}
 		status, header, body, err := c.attempt(ctx, spec)
+		if spec.submission != nil && status/100 == 2 {
+			if id := taskIDFromLocation(header); id != "" {
+				spec.submission.taskID = id
+			}
+		}
 		if err != nil {
 			if ctx.Err() != nil || !spec.replayable || attempt >= c.maxRetries {
 				wrapped := fmt.Errorf("spicy: %s %s: %w", spec.method, spec.path, err)
@@ -2284,6 +2311,9 @@ func (c *Client) do(ctx context.Context, spec request) error {
 		}
 
 		if status/100 != 2 || env.Code != CodeSuccess {
+			if spec.submission != nil && nothingOwed(status, env) {
+				*spec.submission = earlier
+			}
 			// A server that asks for a longer wait than this call can give gets its answer handed
 			// back at once rather than slept through: see canWaitFor.
 			if spec.replayable && attempt < c.maxRetries && retryableCode[env.Code] {
@@ -2360,6 +2390,9 @@ func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, [
 		req.Header.Set(name, value)
 	}
 
+	if spec.submission != nil {
+		spec.submission.unknown = true
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return 0, nil, nil, err

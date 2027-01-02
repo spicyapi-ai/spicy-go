@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Nothing paid for gets lost when a call fails halfway.** `CreateTask` and `RetryTask` failures
+  carry a `*CreateError` with the `IdempotencyKey` that was sent, `OutcomeUnknown` (whether a task
+  may exist after all) and the `TaskID` when a damaged response still named it. `WaitForTerminal`
+  failures carry a `*WaitError` with the `TaskID`, including a cancelled context, a passed deadline,
+  a refused poll, a network fault and `*WaitTimeoutError`. Find them with `errors.As`; the error text
+  says how to get the task back.
+- Sentinels for `errors.Is`: `ErrInsufficientBalance`, `ErrSpendCapReached` and `ErrPermission`, with
+  `ErrModelNotAllowed`, `ErrIPNotAllowed`, `ErrRegionBlocked`, `ErrAdultConfirmationRequired` and
+  `ErrEmailNotVerified` under it, and the codes `CodeModelNotAllowed`, `CodeIPNotAllowed`,
+  `CodeRegionBlocked` and `CodeAdultConfirmationRequired`.
+
+### Changed
+
+- A call the server refused is still returned as `*APIError`, and `errors.Is` still matches
+  `context.Canceled` and `context.DeadlineExceeded`. Two comparisons that used to work by accident no
+  longer do: `err == context.Canceled` on an error from `CreateTask`, `RetryTask` or
+  `WaitForTerminal` (use `errors.Is`), and an `APIError` literal without field names.
+- An accepted submission whose response names no task is now an error instead of a result with an
+  empty `TaskID`. The ID is read from the `Location` header first.
+- The pinned contract follows the published one: new failure reasons for top-ups and checkout, and
+  the fields that come with them.
+
 ## v0.4.0 — 2026-11-03
 
 ### Added

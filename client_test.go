@@ -290,6 +290,11 @@ func TestVerifyWebhookEventTask(t *testing.T) {
 	if err := json.Unmarshal(event.Data.Object, &task); err != nil || task.TaskID != "job_1" || task.Output == nil || task.Output.Text != "café" {
 		t.Fatalf("task = %+v, err = %v", task, err)
 	}
+	// An event type added later must still verify, so that a handler can ignore it and answer 2xx.
+	later, err := verify(strings.Replace(body, "task.succeeded", "event.added_later", 1))
+	if err != nil || later.Type != "event.added_later" {
+		t.Fatalf("unknown event type: %+v, %v", later, err)
+	}
 	if _, err := VerifyWebhook(secret, header, []byte(body), 0); !errors.Is(err, ErrWebhookRejected) {
 		t.Fatalf("per-task verifier accepted an endpoint event: %v", err)
 	}

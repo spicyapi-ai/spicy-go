@@ -85,6 +85,12 @@ var readmeSnippets = []readmeSnippet{
 		name:   "Errors",
 		anchor: "var apiErr *spicy.APIError",
 	},
+	{
+		name:   "When a call fails halfway",
+		anchor: "var failed *spicy.CreateError",
+		prelude: "request := spicy.CreateTaskInput{Model: \"m\", Input: map[string]any{\"prompt\": \"p\"}}\n" +
+			"key, _ := spicy.NewIdempotencyKey()\n",
+	},
 }
 
 var readmeGoFence = regexp.MustCompile("(?ms)^```go[^\n]*\n(.*?)^```$")
@@ -105,6 +111,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"time"
 
 	spicy "github.com/spicyapi-ai/spicy-go"
 )
@@ -115,6 +122,7 @@ var (
 	_ = context.Background
 	_ = errors.As
 	_ = log.Println
+	_ = time.Minute
 	_ = spicy.APIBaseURL
 )
 
