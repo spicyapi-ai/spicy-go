@@ -349,8 +349,8 @@ shared by three different business codes**, so the status alone is not enough to
 | `50301` | no usable deployment or price right now | refresh the catalogue, do not hammer |
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |
 
-The named errors work with `errors.Is`, and `ErrPermission` matches every `403`. A `402` or `403` is
-never retried for you: nothing changes until someone acts.
+The named errors work with `errors.Is`, and `ErrPermission` matches every `403` code. A `402` or
+`403` is never retried for you: nothing changes until someone acts.
 
 ## When a call fails halfway
 

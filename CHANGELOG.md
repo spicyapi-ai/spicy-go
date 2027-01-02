@@ -10,7 +10,9 @@
   failures carry a `*WaitError` with the `TaskID`, including a cancelled context, a passed deadline,
   a refused poll, a network fault and `*WaitTimeoutError`. Find them with `errors.As`; the error text
   says how to get the task back. A `409` with `Retry-After` counts as unknown: an earlier request
-  with the same key is still being processed, so wait and resend under that key.
+  with the same key is still being processed, so wait and resend under that key. So does a refusal
+  that follows a lost answer, including when `net/http` itself repeated the request because a reused
+  connection broke.
 - Sentinels for `errors.Is`: `ErrInsufficientBalance`, `ErrSpendCapReached` and `ErrPermission`, with
   `ErrModelNotAllowed`, `ErrIPNotAllowed`, `ErrRegionBlocked`, `ErrAdultConfirmationRequired` and
   `ErrEmailNotVerified` under it, and the codes `CodeModelNotAllowed`, `CodeIPNotAllowed`,

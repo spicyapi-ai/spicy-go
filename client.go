@@ -56,6 +56,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -2312,6 +2313,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 
 		if status/100 != 2 || env.Code != CodeSuccess {
 			if spec.submission != nil && nothingOwed(status, header, env) {
+				earlier.unknown = earlier.unknown || spec.submission.resent
 				*spec.submission = earlier
 			}
 			// A server that asks for a longer wait than this call can give gets its answer handed
@@ -2365,6 +2367,11 @@ func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, [
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
+	var sends *atomic.Int32
+	if spec.submission != nil {
+		ctx, sends = countSends(ctx)
+	}
+
 	var payload io.Reader
 	if spec.body != nil {
 		raw, err := json.Marshal(spec.body)
@@ -2398,6 +2405,9 @@ func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, [
 		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if spec.submission != nil {
+		spec.submission.resent = lostAnAnswer(sends, resp)
+	}
 
 	// Read ceiling: a broken intermediary can emit bytes indefinitely, and without a ceiling that
 	// consumes the whole process.

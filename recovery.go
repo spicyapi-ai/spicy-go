@@ -6,19 +6,22 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 )
 
 // Sentinels for the refusals an integration usually handles on purpose. Test an
-// error against them with errors.Is; they are decided by the business code (and,
-// for ErrPermission, the HTTP status), never by the message. None of these is
-// ever retried automatically: nothing changes until someone acts.
+// error against them with errors.Is; they are decided by the business code, never
+// by the message or the HTTP status alone. None of these is ever retried
+// automatically: nothing changes until someone acts.
 var (
-	// ErrPermission: the call is not permitted (HTTP 403). The more specific
-	// 403 sentinels below all wrap it, so one check covers them. A 403 that
-	// matches none of them means the key lacks the permission this call needs,
-	// or the account cannot call the API right now.
+	// ErrPermission: the service does not permit the call (403 and every 403xx
+	// code). The more specific 403 sentinels below all wrap it, so one check
+	// covers them. When none of them matches, the key lacks the permission this
+	// call needs, or the account cannot call the API right now. A 403 page from
+	// a proxy has no business code and does not match.
 	ErrPermission = errors.New("spicy: permission denied")
 	// ErrModelNotAllowed: this API key is limited to other models (40301).
 	ErrModelNotAllowed = fmt.Errorf("%w: this API key may not use the model", ErrPermission)
@@ -46,7 +49,7 @@ var (
 func (e *APIError) Is(target error) bool {
 	switch target {
 	case ErrPermission:
-		return e.Status == http.StatusForbidden || codeClass(e.Code) == http.StatusForbidden
+		return codeClass(e.Code) == http.StatusForbidden
 	case ErrModelNotAllowed:
 		return e.Code == CodeModelNotAllowed
 	case ErrIPNotAllowed:
@@ -192,6 +195,31 @@ func attach(err, details error) error {
 type submission struct {
 	unknown bool
 	taskID  string
+	// resent is set when net/http sent the latest attempt more than once, which
+	// makes its answer one about the last copy only.
+	resent bool
+}
+
+// countSends returns a context that counts how often net/http sends the request
+// it is used for. That can be twice: a POST with an Idempotency-Key counts as
+// replayable, so when a reused connection breaks before the answer, net/http
+// sends it again and returns only the second answer. The first copy may have
+// created the task all the same. A trace already in ctx keeps working.
+func countSends(ctx context.Context) (context.Context, *atomic.Int32) {
+	sends := new(atomic.Int32)
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() { sends.Add(1) },
+	}), sends
+}
+
+// lostAnAnswer reports whether more copies were sent than answers came back.
+// Every redirect that was followed is an answer too.
+func lostAnAnswer(sends *atomic.Int32, resp *http.Response) bool {
+	answers := int32(1)
+	for req := resp.Request; req != nil && req.Response != nil; req = req.Response.Request {
+		answers++
+	}
+	return sends.Load() > answers
 }
 
 // failed turns err into the error the paid call returns.
@@ -216,8 +244,9 @@ func (s *submission) accepted(taskID *string, path string) error {
 
 // nothingOwed reports whether one attempt's answer proves that the attempt left
 // nothing to pay for. Only the service itself can say so, which takes its
-// complete envelope: a proxy's own error page, whatever its status, says nothing
-// about what happened behind it. A 408 and every 5xx leave it open too, except
+// complete envelope under the matching HTTP status: a proxy's own error page says
+// nothing about what happened behind it, and a 2xx that carries a refusal
+// contradicts itself. A 408 and every 5xx leave it open too, except
 // for the two codes that settle it, and so does a 409 with Retry-After: an
 // earlier request under the same key is still being processed and may be about to
 // create the task.
@@ -225,12 +254,14 @@ func nothingOwed(status int, header http.Header, env envelope) bool {
 	if env.Msg == "" || env.RequestID == "" || (status == http.StatusConflict && header.Get("Retry-After") != "") {
 		return false
 	}
+	if status != codeClass(env.Code) {
+		return false
+	}
 	switch env.Code {
 	case CodeModelUnavailable, CodeGenerationRefunded:
 		return true
 	}
-	class := codeClass(env.Code)
-	return class/100 == 4 && class != http.StatusRequestTimeout && (status == class || status/100 == 2)
+	return status/100 == 4 && status != http.StatusRequestTimeout
 }
 
 // stillProcessing reports a 409 that asks to wait, as opposed to a key that is

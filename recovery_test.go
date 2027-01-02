@@ -3,9 +3,11 @@ package spicy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -123,6 +125,11 @@ func TestFailedSubmissionKeepsKeyAndTellsWhetherATaskMayExist(t *testing.T) {
 		{"2xx without data", -1, []answer{envelopeAnswer(202, `{"code":200,"msg":"success","request_id":"r"}`, nil)}, true, "", 1},
 		{"2xx without a task ID", -1, []answer{envelopeAnswer(202, okData(`{"state":"queued"}`).body, nil)}, true, "", 1},
 		{"2xx with one unreadable field", -1, []answer{envelopeAnswer(202, okData(`{"deadlineAt":"soon","taskId":"job_1"}`).body, nil)}, true, "job_1", 1},
+		{"2xx carrying a refusal", 2, []answer{envelopeAnswer(200, failed(401, 401, "", nil).body, jobLocation)}, true, "job_1", 1},
+		{"2xx carrying a refusal and naming nothing", 2,
+			[]answer{envelopeAnswer(200, failed(403, CodeModelNotAllowed, "", nil).body, nil)}, true, "", 1},
+		{"2xx carrying a refund", 2,
+			[]answer{envelopeAnswer(200, failed(503, CodeGenerationRefunded, "", nil).body, jobLocation)}, true, "job_1", 1},
 		{"Location on a refusal", -1, []answer{envelopeAnswer(500, failed(500, 500, "", nil).body, jobLocation)}, true, "", 1},
 
 		{"409 while the first request is processed", 2,
@@ -176,6 +183,77 @@ func TestFailedSubmissionKeepsKeyAndTellsWhetherATaskMayExist(t *testing.T) {
 					t.Errorf("task named = %v in %q", named, text)
 				}
 			})
+		}
+	}
+}
+
+// net/http sends a POST that carries an Idempotency-Key a second time, without telling anyone, when a
+// reused connection breaks before the answer. The refusal it then returns is about the second copy.
+func TestRefusalOfACopyNetHTTPResentKeepsTheOutcomeUnknown(t *testing.T) {
+	warm := envelopeAnswer(200, okData(`{"taskId":"job_0","model":"m","state":"running"}`).body, nil)
+	redirect := func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, r.URL.Path, http.StatusTemporaryRedirect)
+	}
+	type scenario struct {
+		name    string
+		answers []answer
+		unknown bool
+		sends   int64 // at least
+	}
+	cases := []scenario{
+		{"refused at once", []answer{refuse(401, 401)}, false, 1},
+		{"redirected, then refused", []answer{redirect, refuse(401, 401)}, false, 2},
+		// Go 1.23 does not resend a redirected request and reports the loss; later versions do.
+		{"redirected, lost, then refused", []answer{redirect, drop, refuse(401, 401)}, true, 2},
+	}
+	for _, code := range []int{401, 429, CodeInsufficientBalance, CodeModelNotAllowed} {
+		cases = append(cases, scenario{fmt.Sprintf("lost, then refused with %d", code), []answer{drop, refuse(codeClass(code), code)}, true, 2})
+	}
+	for call, submit := range paidCalls {
+		for _, tc := range cases {
+			t.Run(call+"/"+tc.name, func(t *testing.T) {
+				client, calls := answering(t, Options{MaxRetries: -1}, append([]answer{warm}, tc.answers...)...)
+				if _, err := client.GetTask(context.Background(), "job_0"); err != nil {
+					t.Fatalf("warm the connection: %v", err)
+				}
+				var seen atomic.Int64
+				ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{WroteHeaders: func() { seen.Add(1) }})
+				_, err := submit(ctx, client)
+				var failure *CreateError
+				if !errors.As(err, &failure) || failure.OutcomeUnknown != tc.unknown || failure.IdempotencyKey != recoveryKey {
+					t.Errorf("got %+v, %v; want unknown %v", failure, err, tc.unknown)
+				}
+				sends := calls.Load() - 1
+				if sends < tc.sends {
+					t.Errorf("the server saw %d copies, want at least %d", sends, tc.sends)
+				}
+				if got := seen.Load(); got != sends {
+					t.Errorf("the caller's own trace saw %d copies, the server %d", got, sends)
+				}
+			})
+		}
+	}
+}
+
+// A refusal over HTTP/2 has to stay as clear as one over HTTP/1.1.
+func TestRefusalOverHTTP2IsClear(t *testing.T) {
+	var proto atomic.Value
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto.Store(r.Proto)
+		refuse(401, 401)(w, r)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	client, err := New(Options{APIKey: "sk-test", BaseURL: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // a new connection, then a reused one
+		_, err = client.CreateTask(context.Background(), recoveryInput, recoveryKey, CreateTaskOptions{})
+		var failure *CreateError
+		if !errors.As(err, &failure) || failure.OutcomeUnknown || proto.Load() != "HTTP/2.0" {
+			t.Errorf("over %v: %+v, %v", proto.Load(), failure, err)
 		}
 	}
 }
@@ -399,6 +477,12 @@ func TestRefusalsAreClassifiedByCode(t *testing.T) {
 	}
 	if plain := (&APIError{Status: 403, Code: 403}); !errors.Is(plain, ErrPermission) || errors.Is(plain, ErrModelNotAllowed) {
 		t.Error("a plain 403 must match ErrPermission alone")
+	}
+	// A proxy's page says nothing about what the key may do.
+	client, _ := answering(t, Options{}, envelopeAnswer(403, "<html>blocked by a proxy</html>", nil))
+	_, err := client.CreateTask(context.Background(), recoveryInput, recoveryKey, CreateTaskOptions{})
+	if page, direct := err.(*APIError); !direct || page.Status != 403 || page.Code != 0 || errors.Is(err, ErrPermission) {
+		t.Errorf("a proxy's 403 page: %T %v, ErrPermission = %v", err, err, errors.Is(err, ErrPermission))
 	}
 	if errors.Is(&APIError{Status: 404, Code: 404}, ErrPermission) {
 		t.Error("a 404 matched ErrPermission")
